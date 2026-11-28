@@ -22,10 +22,12 @@ import hashlib
 import json
 import re
 
+from .knowledge.diagnosis_terms import last_heading
 from .knowledge.mdm_tests import resolve_test
 from .schemas import Evidence, VisitBundle
 
 VERSION = "office-mdm-risk.2026-09-30.v4"
+_LABEL_LINE = re.compile(r"([A-Za-z][A-Za-z /'-]{0,60}):.*", re.S)
 ACTIONS = ("medication_management", "toxicity_monitoring", "surgery_decision",
            "hospitalization_decision", "life_sustaining_decision",
            "social_constraint", "individualized_management")
@@ -182,8 +184,8 @@ def _anchor(quote: object, source: str, bundle: VisitBundle) -> _Anchor | None:
     if not isinstance(text, str) or len(text) > 500_000 or text.count(quote) != 1:
         return None
     pos = text.index(quote)
-    headings = list(re.finditer(r"(?m)^\s*([A-Za-z][A-Za-z /'-]{0,60}):", text[:pos]))
-    if headings and re.search(r"\b(?:history|medications|patient|family|caregiver|reported|quotation|example|template)\b", headings[-1][1], re.I):
+    heading = last_heading(text[:pos], _LABEL_LINE)
+    if heading and re.search(r"\b(?:history|medications|patient|family|caregiver|reported|quotation|example|template)\b", heading[1], re.I):
         return None
     contexts = [(a, b) for a, b in _sentences(text) if max(a, pos) < min(b, pos + len(quote))]
     if not contexts:

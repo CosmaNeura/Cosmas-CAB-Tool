@@ -81,21 +81,48 @@ _FAMILY = re.compile(r"\b(?:family history|mother|father|sister|brother|parent|"
 _DENIED = re.compile(r"\b(?:absent|denied|excluded)\b")
 _NON_AFFIRMED = re.compile(r"\b(?:may have|might have|at risk for|at risk of|screen(?:ing)? for)\b")
 _ABBREVIATIONS = {"hx", "fhx", "pmh", "dr", "mr", "mrs", "ms", "vs", "etc"}
+_ABBREVIATION_WINDOW = max(map(len, _ABBREVIATIONS)) + 2
 _RELATION = re.compile(r"\b(?:due to|caused by|complicated by|secondary to|associated with)\b")
 _NEGATIVE_PREDICATE = re.compile(
     r"\b(?:(?:is|was|has|have|had) (?:now )?(?:resolved|unlikely|not present|not active|not diagnosed)"
     r"|(?:(?:has|have|had) )?(?:never|not(?: ever)?) (?:been )?diagnosed)\b"
 )
 _HEADING = re.compile(
-    r"(?im)^\s*(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
-    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?\s*$"
+    r"(?i)(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
+    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?"
 )
+# A heading's colon may sit alone on a following line; it stays part of the
+# heading so the line break before the quote is preserved.
+_HEADING_COLON_LINE = re.compile(r"\s*:[^\S\n]*(?=\n|\Z)")
+
+
+def _last_heading_line(text: str, heading: re.Pattern[str]) -> tuple[int, int, re.Match[str]] | None:
+    # Keep this a per-line scan: a multiline ``^\s*`` regex over a long run of
+    # blank lines backtracks quadratically.
+    end = len(text)
+    while end >= 0:
+        start = text.rfind("\n", 0, end) + 1
+        line = text[start:end].strip()
+        if line:
+            match = heading.fullmatch(line)
+            if match:
+                return start, end, match
+        end = start - 1
+    return None
+
+
+def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
+    """Return the last line of ``text`` whose stripped content fullmatches ``heading``."""
+    found = _last_heading_line(text, heading)
+    return found[2] if found else None
 
 
 def _boundaries(text: str) -> list[int]:
     boundaries = [0]
     for m in re.finditer(r"[;\n]+|(?<=[.!?])\s+", text):
-        preceding = re.search(r"([a-z]+)\.$", text[:m.start()].lower())
+        # A word that fills this window is longer than any abbreviation, so a
+        # longer look-back cannot change the result.
+        preceding = re.search(r"([a-z]+)\.$", text[max(0, m.start() - _ABBREVIATION_WINDOW):m.start()].lower())
         if preceding and preceding[1] in _ABBREVIATIONS:
             continue
         boundaries.append(m.end())
@@ -300,9 +327,12 @@ def anchor_context(quote: str, source: str) -> str | None:
     before = max(p for p in boundaries if p <= start)
     after = min(p for p in boundaries if p >= end)
     context = source[before:after]
-    headings = list(_HEADING.finditer(source[:before]))
-    if headings:
+    prefix = source[:before]
+    found = _last_heading_line(prefix, _HEADING)
+    if found:
+        start, end, match = found
+        colon = None if match.group().endswith(":") else _HEADING_COLON_LINE.match(prefix, end)
         # Section assertions survive newline/sentence clipping. The prefix is
         # validation context only; the rendered evidence remains the exact span.
-        context = headings[-1].group().strip() + " " + context
+        context = prefix[start:colon.end() if colon else end].strip() + " " + context
     return context
