@@ -91,14 +91,14 @@ _HEADING = re.compile(
     r"(?i)(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
     r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?"
 )
+# A heading's colon may sit alone on a following line; it stays part of the
+# heading so the line break before the quote is preserved.
+_HEADING_COLON_LINE = re.compile(r"\s*:[^\S\n]*(?=\n|\Z)")
 
 
-def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
-    """Return the last line of ``text`` whose stripped content fullmatches ``heading``.
-
-    Keep this a per-line scan: a multiline ``^\\s*`` regex over a long run of
-    blank lines backtracks quadratically.
-    """
+def _last_heading_line(text: str, heading: re.Pattern[str]) -> tuple[int, int, re.Match[str]] | None:
+    # Keep this a per-line scan: a multiline ``^\s*`` regex over a long run of
+    # blank lines backtracks quadratically.
     end = len(text)
     while end >= 0:
         start = text.rfind("\n", 0, end) + 1
@@ -106,9 +106,15 @@ def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
         if line:
             match = heading.fullmatch(line)
             if match:
-                return match
+                return start, end, match
         end = start - 1
     return None
+
+
+def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
+    """Return the last line of ``text`` whose stripped content fullmatches ``heading``."""
+    found = _last_heading_line(text, heading)
+    return found[2] if found else None
 
 
 def _boundaries(text: str) -> list[int]:
@@ -321,9 +327,12 @@ def anchor_context(quote: str, source: str) -> str | None:
     before = max(p for p in boundaries if p <= start)
     after = min(p for p in boundaries if p >= end)
     context = source[before:after]
-    heading = last_heading(source[:before], _HEADING)
-    if heading:
+    prefix = source[:before]
+    found = _last_heading_line(prefix, _HEADING)
+    if found:
+        start, end, match = found
+        colon = None if match.group().endswith(":") else _HEADING_COLON_LINE.match(prefix, end)
         # Section assertions survive newline/sentence clipping. The prefix is
         # validation context only; the rendered evidence remains the exact span.
-        context = heading.group() + " " + context
+        context = prefix[start:colon.end() if colon else end].strip() + " " + context
     return context
