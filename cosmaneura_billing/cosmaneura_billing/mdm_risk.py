@@ -24,6 +24,7 @@ import re
 
 from .knowledge.mdm_tests import resolve_test
 from .schemas import Evidence, VisitBundle
+from .source_headings import nearest_heading
 
 VERSION = "office-mdm-risk.2026-09-30.v4"
 ACTIONS = ("medication_management", "toxicity_monitoring", "surgery_decision",
@@ -66,6 +67,9 @@ _CONTINUATIONS = frozenset(("continue", "continued", "continuing", "renew", "ren
                              "renewing", "refill", "refilled", "refilling"))
 _BOUNDARY = re.compile(r"(?<!Dr\.)(?<!Mr\.)(?<!Ms\.)(?<=[.!?])\s+|\n")
 _SPEAKER = re.compile(r"^\s*(?:physician|qhp|provider|doctor)\s*:\s*", re.I)
+_LABEL = re.compile(r"([A-Za-z][A-Za-z /'-]{0,60}):")
+_BAD_LABEL = re.compile(r"\b(?:history|medications|patient|family|caregiver|reported|"
+                        r"quotation|example|template)\b", re.I)
 _BAD = re.compile(
     r"\b(?:hypothetical|template|example|retracted|incorrect|correction|"
     r"(?:patient|pt|mother|father|spouse|caregiver)\s*(?::|says?\b|said\b|reports?\b|reported\b|states?\b|stated\b|requests?\b)|"
@@ -182,8 +186,8 @@ def _anchor(quote: object, source: str, bundle: VisitBundle) -> _Anchor | None:
     if not isinstance(text, str) or len(text) > 500_000 or text.count(quote) != 1:
         return None
     pos = text.index(quote)
-    headings = list(re.finditer(r"(?m)^\s*([A-Za-z][A-Za-z /'-]{0,60}):", text[:pos]))
-    if headings and re.search(r"\b(?:history|medications|patient|family|caregiver|reported|quotation|example|template)\b", headings[-1][1], re.I):
+    heading = nearest_heading(text, pos, _LABEL, whole_line=False)
+    if heading and _BAD_LABEL.search(heading[1]):
         return None
     contexts = [(a, b) for a, b in _sentences(text) if max(a, pos) < min(b, pos + len(quote))]
     if not contexts:

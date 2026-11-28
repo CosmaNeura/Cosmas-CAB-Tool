@@ -15,6 +15,7 @@ import re
 
 from .knowledge.diagnosis_terms import normalize as _terminology_normalize
 from .schemas import Evidence, VisitBundle
+from .source_headings import nearest_heading
 
 VERSION = "office-mdm-problems.2026-09-30.v4"
 _MAX_EVENTS = 20
@@ -23,6 +24,7 @@ _SPEAKER = re.compile(r"^\s*(?:physician|qhp|provider|doctor)\s*:\s*", re.I)
 _COORDINATED_REQUEST = re.compile(r",\s*(?:plus|and) (?:a |the )?request for\b", re.I)
 _BAD_HEADING = re.compile(r"\b(?:family|fhx|pmhx|pmh|past medical|history|patient|caregiver|"
                           r"reported|quotation|example|template|differential)\b", re.I)
+_HEADING_LINE = re.compile(r"([A-Za-z][A-Za-z /'-]{0,60}):")
 _BAD_CONTEXT = re.compile(
     r"\b(?:hypothetical|example|template|retracted|incorrect|correction|corrected|"
     r"family history|fhx|pmhx|past medical history|"
@@ -216,8 +218,8 @@ def _anchor(quote: object, source: str, bundle: VisitBundle, *, care_block=False
     pos = text.find(quote)
     if pos < 0 or text.find(quote, pos + 1) >= 0:
         return None
-    headings = list(re.finditer(r"(?m)^\s*([A-Za-z][A-Za-z /'-]{0,60}):\s*$", text[:pos]))
-    if headings and _BAD_HEADING.search(headings[-1][1]):
+    heading = nearest_heading(text, pos, _HEADING_LINE)
+    if heading and _BAD_HEADING.search(heading[1]):
         return None
     spans = [(a, b) for a, b in _sentences(text) if max(a, pos) < min(b, pos + len(quote))]
     if not spans or (len(spans) > 3 and not care_block):
