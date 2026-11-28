@@ -81,6 +81,7 @@ _FAMILY = re.compile(r"\b(?:family history|mother|father|sister|brother|parent|"
 _DENIED = re.compile(r"\b(?:absent|denied|excluded)\b")
 _NON_AFFIRMED = re.compile(r"\b(?:may have|might have|at risk for|at risk of|screen(?:ing)? for)\b")
 _ABBREVIATIONS = {"hx", "fhx", "pmh", "dr", "mr", "mrs", "ms", "vs", "etc"}
+_ABBREVIATION_WINDOW = max(map(len, _ABBREVIATIONS)) + 2
 _RELATION = re.compile(r"\b(?:due to|caused by|complicated by|secondary to|associated with)\b")
 _NEGATIVE_PREDICATE = re.compile(
     r"\b(?:(?:is|was|has|have|had) (?:now )?(?:resolved|unlikely|not present|not active|not diagnosed)"
@@ -113,7 +114,9 @@ def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
 def _boundaries(text: str) -> list[int]:
     boundaries = [0]
     for m in re.finditer(r"[;\n]+|(?<=[.!?])\s+", text):
-        preceding = re.search(r"([a-z]+)\.$", text[:m.start()].lower())
+        # A word that fills this window is longer than any abbreviation, so a
+        # longer look-back cannot change the result.
+        preceding = re.search(r"([a-z]+)\.$", text[max(0, m.start() - _ABBREVIATION_WINDOW):m.start()].lower())
         if preceding and preceding[1] in _ABBREVIATIONS:
             continue
         boundaries.append(m.end())
