@@ -11,6 +11,8 @@ from __future__ import annotations
 import re
 import unicodedata
 
+from ..source_headings import nearest_heading
+
 VERSION = "clinical-terms.2026-10-02.v3"
 
 # Phrase-local aliases. Order matters: expand abbreviations before phrases.
@@ -87,15 +89,19 @@ _NEGATIVE_PREDICATE = re.compile(
     r"|(?:(?:has|have|had) )?(?:never|not(?: ever)?) (?:been )?diagnosed)\b"
 )
 _HEADING = re.compile(
-    r"(?im)^\s*(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
-    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?\s*$"
+    r"(?i)(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
+    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?"
 )
+# Longer than any abbreviation plus its period and a trailing newline, so a
+# truncated word inside the window can never equal an abbreviation.
+_ABBREVIATION_WINDOW = 32
 
 
 def _boundaries(text: str) -> list[int]:
     boundaries = [0]
     for m in re.finditer(r"[;\n]+|(?<=[.!?])\s+", text):
-        preceding = re.search(r"([a-z]+)\.$", text[:m.start()].lower())
+        window = text[max(0, m.start() - _ABBREVIATION_WINDOW):m.start()]
+        preceding = re.search(r"([a-z]+)\.$", window.lower())
         if preceding and preceding[1] in _ABBREVIATIONS:
             continue
         boundaries.append(m.end())
@@ -300,9 +306,9 @@ def anchor_context(quote: str, source: str) -> str | None:
     before = max(p for p in boundaries if p <= start)
     after = min(p for p in boundaries if p >= end)
     context = source[before:after]
-    headings = list(_HEADING.finditer(source[:before]))
-    if headings:
+    heading = nearest_heading(source, before, _HEADING)
+    if heading:
         # Section assertions survive newline/sentence clipping. The prefix is
         # validation context only; the rendered evidence remains the exact span.
-        context = headings[-1].group().strip() + " " + context
+        context = heading.group() + " " + context
     return context
