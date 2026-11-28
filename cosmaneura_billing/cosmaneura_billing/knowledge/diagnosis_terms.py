@@ -87,9 +87,27 @@ _NEGATIVE_PREDICATE = re.compile(
     r"|(?:(?:has|have|had) )?(?:never|not(?: ever)?) (?:been )?diagnosed)\b"
 )
 _HEADING = re.compile(
-    r"(?im)^\s*(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
-    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?\s*$"
+    r"(?i)(?:family history|past medical history|fhx|pmhx|pmh|history|differential(?: diagnosis)?|"
+    r"assessment(?: and plan)?|plan|hpi|ros|social history)\s*:?"
 )
+
+
+def last_heading(text: str, heading: re.Pattern[str]) -> re.Match[str] | None:
+    """Return the last line of ``text`` whose stripped content fullmatches ``heading``.
+
+    Keep this a per-line scan: a multiline ``^\\s*`` regex over a long run of
+    blank lines backtracks quadratically.
+    """
+    end = len(text)
+    while end >= 0:
+        start = text.rfind("\n", 0, end) + 1
+        line = text[start:end].strip()
+        if line:
+            match = heading.fullmatch(line)
+            if match:
+                return match
+        end = start - 1
+    return None
 
 
 def _boundaries(text: str) -> list[int]:
@@ -300,9 +318,9 @@ def anchor_context(quote: str, source: str) -> str | None:
     before = max(p for p in boundaries if p <= start)
     after = min(p for p in boundaries if p >= end)
     context = source[before:after]
-    headings = list(_HEADING.finditer(source[:before]))
-    if headings:
+    heading = last_heading(source[:before], _HEADING)
+    if heading:
         # Section assertions survive newline/sentence clipping. The prefix is
         # validation context only; the rendered evidence remains the exact span.
-        context = headings[-1].group().strip() + " " + context
+        context = heading.group() + " " + context
     return context
