@@ -52,6 +52,9 @@ def schema():
                 WHERE table_schema='public' AND table_name='chase_communication_provider_events'
                   AND column_name='error_code'""").fetchone():
             db.execute((root / "027_communications_delivery_errors.up.sql").read_text(), prepare=False)
+        if not db.execute("""SELECT 1 FROM pg_trigger WHERE tgrelid='public.chase_contact_routes'::regclass
+                AND tgname='chase_contact_routes_sms_lock'""").fetchone():
+            db.execute((root / "029_chase_sms_single_route_attribution.up.sql").read_text(), prepare=False)
 
 
 @pytest.fixture
@@ -247,9 +250,13 @@ def test_ambiguous_inbound_held_and_suppresses_all_matching_cases(lane):
     assert event["held"] is True
     for case, binding in [(lane.case, first), ("case-b", second)]:
         view = lane.store.case_view(case)
-        assert view["heldInboundCount"] == 1 and view["events"] == []
+        # A shared current number keeps the reply in the unassigned inbox only.
+        assert view["heldInboundCount"] == 0 and view["events"] == []
         assert view["suppression"]["sms"] is True
         fails("communications_contact_suppressed", lambda: prepare(lane, binding, case_id=case))
+    seed_case(lane, case="case-b", phone="+12025550101", observed="2020-01-02T00:00:00Z")
+    assert lane.store.case_view(lane.case)["heldInboundCount"] == 1
+    assert lane.store.case_view("case-b")["heldInboundCount"] == 0
 
 
 def test_reply_to_superseded_number_is_held_without_suppressing_new_number(lane):
@@ -258,7 +265,7 @@ def test_reply_to_superseded_number_is_held_without_suppressing_new_number(lane)
     current = bind(lane, contact_snapshot_id=snapshot)
     assert receive(lane, "STOP")["held"] is True
     view = lane.store.case_view(lane.case)
-    assert view["events"] == [] and view["heldInboundCount"] == 1
+    assert view["events"] == [] and view["heldInboundCount"] == 0
     assert view["suppression"]["sms"] is False
     assert prepare(lane, current)["status"] == "prepared"
 

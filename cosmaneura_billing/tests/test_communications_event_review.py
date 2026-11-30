@@ -31,12 +31,38 @@ def decide(lane, item, decision="handled", **changes):
     return review(lane).decide(case, **args)
 
 
+def now():
+    return datetime.now(timezone.utc).isoformat()
+
+
 def held_reply(lane, **values):
+    """Shared current number: the webhook holds the reply and no chase lists it."""
     bind(lane)
-    snap = seed_case(lane, case="case-b", observed=datetime.now(timezone.utc).isoformat())
+    snap = seed_case(lane, case="case-b", observed=now())
     bind(lane, case_id="case-b", contact_snapshot_id=snap)
     receive(lane, "sms_inbound", **values)
-    return review(lane).read(lane.case)["items"][0], review(lane).read("case-b")["items"][0]
+    for case in [lane.case, "case-b"]:
+        assert review(lane).read(case)["items"] == []
+
+
+def sole_holder_reply(lane, **values):
+    """Held reply that case-b alone can claim after case-a's number changes."""
+    held_reply(lane, **values)
+    seed_case(lane, phone="+12025550101", observed=now())
+    assert review(lane).read(lane.case)["items"] == []
+    return review(lane).read("case-b")["items"][0]
+
+
+def inbox_decide(lane, item, decision, case_id=None, contact_snapshot_id=None):
+    return review(lane).decide_unassigned(action_id=str(uuid4()), event_ref=item["ref"],
+        source_hash=item["sourceHash"], decision=decision, actor_tenant_id=lane.tenant,
+        actor_id=lane.actor, case_id=case_id, contact_snapshot_id=contact_snapshot_id)
+
+
+def inbox_item(lane):
+    items = review(lane).unassigned()["items"]
+    assert len(items) == 1
+    return items[0]
 
 
 def test_reply_handling_is_immutable_replayable_attributed_and_visible_in_history(lane):
@@ -58,13 +84,12 @@ def test_reply_handling_is_immutable_replayable_attributed_and_visible_in_histor
         assert db.execute("SELECT count(*) AS n FROM chase_communication_provider_events WHERE practice_id=%s", (lane.practice,)).fetchone()["n"] == 1
 
 
-def test_held_leave_is_case_scoped_and_explicit_attribution_does_not_handle_or_clear_stop(lane):
-    first, second = held_reply(lane, Body="STOP")
-    assert first["held"] and first["canAttribute"] and first["ref"] == second["ref"]
-    fails("communications_review_decision_unavailable", lambda: decide(lane, first))
-    assert decide(lane, first, "leave_unassigned")["totalPending"] == 0
+def test_held_reply_is_listed_only_on_sole_current_route_and_attribution_does_not_clear_stop(lane):
+    item = sole_holder_reply(lane, Body="STOP")
+    assert item["held"] and item["canAttribute"]
     assert review(lane).read("case-b")["heldPending"] == 1
-    result = decide(lane, second, "attribute", case_id="case-b")
+    fails("communications_review_decision_unavailable", lambda: decide(lane, item, case_id="case-b"))
+    result = decide(lane, item, "attribute", case_id="case-b")
     assert result["totalPending"] == 1 and result["heldPending"] == 0
     assigned = result["items"][0]
     assert assigned["reviewState"] == "attributed" and not assigned["held"]
@@ -82,38 +107,45 @@ def test_held_leave_is_case_scoped_and_explicit_attribution_does_not_handle_or_c
         assert db.execute("SELECT state FROM chase_items WHERE practice_id=%s LIMIT 1", (lane.practice,)).fetchone()["state"] == "needs_review"
 
 
-def test_historical_contact_can_be_left_unassigned_but_not_misattached(lane):
+def test_historical_contact_keeps_reply_in_inbox_and_cannot_misattach(lane):
     bind(lane)
-    seed_case(lane, phone="+12025550101", observed=datetime.now(timezone.utc).isoformat())
+    current = seed_case(lane, phone="+12025550101", observed=now())
     receive(lane, "sms_inbound")
-    item = review(lane).read(lane.case)["items"][0]
-    assert item["held"] and not item["canAttribute"] and item["contactSnapshotId"] is None
-    fails("communications_contact_stale", lambda: decide(lane, item, "attribute", contact_snapshot_id=lane.snapshot))
-    assert decide(lane, item, "leave_unassigned")["totalPending"] == 0
+    assert review(lane).read(lane.case)["items"] == []
+    item = inbox_item(lane)
+    item = {"ref": item["ref"], "sourceHash": item["sourceHash"], "contactSnapshotId": lane.snapshot}
+    fails("communications_review_source_stale", lambda: decide(lane, item, "attribute"))
+    fails("communications_contact_stale", lambda: inbox_decide(lane, item, "attribute", lane.case, current))
+    assert inbox_decide(lane, item, "leave_unassigned")["pendingCount"] == 0
 
 
 def test_new_contact_snapshot_invalidates_pending_attribution(lane):
-    first, _ = held_reply(lane)
-    seed_case(lane, observed=datetime.now(timezone.utc).isoformat())
-    fails("communications_contact_stale", lambda: decide(lane, first, "attribute"))
-    assert review(lane).read(lane.case)["totalPending"] == 1
+    item = sole_holder_reply(lane)
+    seed_case(lane, case="case-b", observed=now())
+    fails("communications_review_source_stale", lambda: decide(lane, item, "attribute", case_id="case-b"))
+    fails("communications_contact_stale", lambda: inbox_decide(
+        lane, item, "attribute", "case-b", item["contactSnapshotId"]))
+    assert review(lane).read("case-b")["totalPending"] == 0
+    assert inbox_item(lane)["reviewState"] == "pending"
 
 
 def test_concurrent_attribution_can_assign_only_one_case(lane):
-    first, second = held_reply(lane)
-    def attempt(case, item):
+    item = sole_holder_reply(lane)
+    def attempt(path):
         try:
-            decide(lane, item, "attribute", case_id=case)
+            if path == "chase":
+                decide(lane, item, "attribute", case_id="case-b")
+            else:
+                inbox_decide(lane, item, "attribute", "case-b", item["contactSnapshotId"])
             return True
         except CommunicationsError as exc:
             assert exc.code in {"communications_review_source_stale", "communications_review_decision_unavailable"}
             return False
     with ThreadPoolExecutor(max_workers=2) as pool:
-        outcomes = list(pool.map(lambda pair: attempt(*pair), [(lane.case, first), ("case-b", second)]))
+        outcomes = list(pool.map(attempt, ["chase", "inbox"]))
     assert outcomes.count(True) == 1
     counts = review(lane).counts([lane.case, "case-b"])
-    assert sum(c["pending"] for c in counts.values()) == 1
-    assert sum(c["held"] for c in counts.values()) == 0
+    assert counts == {lane.case: {"pending": 0, "held": 0}, "case-b": {"pending": 1, "held": 0}}
 
 
 def test_failed_outcome_acknowledgment_binds_current_status_and_does_not_resend(lane):
@@ -226,17 +258,23 @@ def test_tenant_rls_and_immutable_history(lane):
 
 
 def test_direct_sql_cannot_fabricate_source_or_handle_held(lane):
-    first, _ = held_reply(lane)
-    for source, decision, snapshot in [("f" * 64, "handled", None), (first["ref"], "handled", None),
-                                       (first["ref"], "attribute", str(uuid4()))]:
+    first = sole_holder_reply(lane)
+    def insert(case, source, decision, snapshot):
         with pytest.raises(psycopg.Error):
             with psycopg.connect(lane.dsn) as db:
                 db.execute("SELECT set_config('cosmaneura.practice_id',%s,true)", (lane.practice,))
                 db.execute("""INSERT INTO chase_communication_event_reviews
                     (practice_id,action_id,case_id,source_ref,source_hash,decision,contact_snapshot_id,actor_tenant_id,actor_id,body_hash)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)""",
-                    (lane.practice,str(uuid4()),lane.case,source,first["sourceHash"],decision,snapshot,lane.tenant,lane.actor,"a"*64))
-    assert review(lane).read(lane.case)["totalPending"] == 1
+                    (lane.practice,str(uuid4()),case,source,first["sourceHash"],decision,snapshot,lane.tenant,lane.actor,"a"*64))
+    for source, decision, snapshot in [("f" * 64, "handled", None), (first["ref"], "handled", None),
+                                       (first["ref"], "attribute", str(uuid4()))]:
+        insert("case-b", source, decision, snapshot)
+    assert review(lane).read("case-b")["totalPending"] == 1
+    # A case-scoped leave rules this case out for later attribution.
+    assert decide(lane, first, "leave_unassigned", case_id="case-b")["totalPending"] == 0
+    insert("case-b", first["ref"], "attribute", first["contactSnapshotId"])
+    assert inbox_item(lane)["reviewState"] == "pending"
 
 
 def test_replay_by_another_current_staff_member_preserves_first_actor(lane):

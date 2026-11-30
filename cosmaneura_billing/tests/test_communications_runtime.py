@@ -459,6 +459,9 @@ def test_actual_held_reply_attribution_and_handle_contract(lane):
             response = post(client, lane, "/bind", chaseId=case, channel="sms", contactSnapshotId=snapshot, confirmedContact=True)
             assert response.status_code == 200, response.text
         assert callback(callbacks, lane, "sms_inbound", Body="Synthetic ambiguous reply").status_code == 200
+        for case in (lane.case, "case-b"):
+            assert post(client, lane, "/review-events", chaseId=case).json()["heldPending"] == 0
+        seed_case(lane, case="case-b", phone="+12025550101", observed=datetime.now(timezone.utc).isoformat())
         held = post(client, lane, "/review-events").json()
         views.append(held)
         assert held["heldPending"] == 1 and held["items"][0]["canAttribute"]

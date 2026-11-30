@@ -18,7 +18,7 @@ from ..models import TERMINAL
 from ..policy import assert_no_phi, MessageContainsPHI
 from ..scheduling import _practice_zone, _quiet_hours, _inside_quiet_hours
 from .postgres import (PostgresCommunicationsStore, _uuid, _iso, _event_time,
-                       _assert_no_unknown_dispatch, _try_execution_lock)
+                       _assert_no_unknown_dispatch, _try_execution_lock, _HELD_ON_CASE)
 from .event_review import CommunicationsEventReview, review_ref
 from .store import CommunicationsError, _hash, _STOP, _START
 from .twilio import (TwilioAdapter, TwilioError, _sid, _phone, _url,
@@ -662,9 +662,7 @@ class CommunicationsDispatcher:
                 key = "sms" if binding["channel"] == "sms" else "automatedVoice"
                 view["suppression"][key] = self._suppressed(db, binding)
             held = db.execute("""SELECT count(*) AS count FROM chase_communication_provider_events e
-                WHERE e.practice_id=%s AND e.kind='sms_inbound' AND e.case_id IS NULL AND EXISTS
-                (SELECT 1 FROM chase_communication_bindings b WHERE b.practice_id=e.practice_id AND b.case_id=%s
-                 AND b.channel='sms' AND b.account_sid=e.account_sid AND b.sender=e.recipient AND b.phone=e.sender)""",
+                WHERE e.practice_id=%s AND e.kind='sms_inbound' AND e.case_id IS NULL AND """ + _HELD_ON_CASE,
                 (self.store.practice_id, case_id)).fetchone()["count"]
             view["heldInboundCount"] += held
             view["truncated"] = view["truncated"] or len(events) > 200

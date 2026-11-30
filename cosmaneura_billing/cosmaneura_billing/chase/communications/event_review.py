@@ -143,6 +143,17 @@ class CommunicationsEventReview:
             ORDER BY i.chase_id LIMIT %s""", (source["sender"], self.store.practice_id, after, after,
                 case_id, case_id, source["source_ref"], source["source_hash"], limit)).fetchall()
 
+    def _current_route_count(self, db, source):
+        # Counts every chase, including ones dismissed for this text: a shared
+        # current number is ambiguous even when one holder was ruled out.
+        return db.execute("""SELECT count(*) AS n FROM (SELECT 1 FROM chase_contact_routes r
+            JOIN chase_contact_snapshots s ON s.practice_id=r.practice_id AND s.contact_snapshot_id=r.contact_snapshot_id
+            WHERE r.practice_id=%s AND r.channel='sms' AND r.destination=%s
+              AND s.contact_snapshot_id=(SELECT c.contact_snapshot_id FROM chase_contact_snapshots c
+                WHERE c.practice_id=s.practice_id AND c.chase_id=s.chase_id
+                ORDER BY c.verified_at DESC,c.created_at DESC,c.contact_snapshot_id DESC LIMIT 1)
+            LIMIT 2) matches""", (self.store.practice_id, source["sender"])).fetchone()["n"]
+
     def unassigned_cases(self, *, event_ref, source_hash, cursor=None, limit=20):
         _page_limit(limit, 20)
         tag = "cases:" + str(event_ref) + ":" + str(source_hash)
@@ -180,7 +191,8 @@ class CommunicationsEventReview:
                 if decision == "attribute":
                     # The trigger repeats this after locking the selected case.
                     choices = self._matching_cases(db, source, case_id=case_id, limit=1)
-                    if not choices or str(choices[0]["contact_snapshot_id"]) != snapshot:
+                    if (not choices or str(choices[0]["contact_snapshot_id"]) != snapshot
+                            or self._current_route_count(db, source) != 1):
                         _fail("contact_stale")
                 prior = db.execute("""INSERT INTO chase_communication_event_reviews
                     (practice_id,action_id,case_id,source_ref,source_hash,decision,contact_snapshot_id,

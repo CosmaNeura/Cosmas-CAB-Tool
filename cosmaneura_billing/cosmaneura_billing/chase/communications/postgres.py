@@ -22,6 +22,22 @@ from .store import (
     _check, _hash, _text,
 )
 
+# Unassigned inbound row ``e`` counts on the bound case only while that case is
+# the sole current contact snapshot in the practice routing SMS to the sender
+# (migration 029); otherwise it stays in the unassigned inbox.
+_HELD_ON_CASE = """EXISTS (SELECT 1 FROM chase_communication_bindings b
+    WHERE b.practice_id=e.practice_id AND b.case_id=%s AND b.channel='sms' AND b.account_sid=e.account_sid
+      AND b.sender=e.recipient AND b.phone=e.sender
+      AND b.contact_snapshot_id=(SELECT s.contact_snapshot_id FROM chase_contact_snapshots s
+        WHERE s.practice_id=b.practice_id AND s.chase_id=b.case_id
+        ORDER BY s.verified_at DESC,s.created_at DESC,s.contact_snapshot_id DESC LIMIT 1))
+    AND (SELECT count(*) FROM chase_contact_routes r
+      JOIN chase_contact_snapshots s ON s.practice_id=r.practice_id AND s.contact_snapshot_id=r.contact_snapshot_id
+      WHERE r.practice_id=e.practice_id AND r.channel='sms' AND r.destination=e.sender
+        AND s.contact_snapshot_id=(SELECT c.contact_snapshot_id FROM chase_contact_snapshots c
+          WHERE c.practice_id=s.practice_id AND c.chase_id=s.chase_id
+          ORDER BY c.verified_at DESC,c.created_at DESC,c.contact_snapshot_id DESC LIMIT 1))=1"""
+
 _EVENT_TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
     r"(?:\.[0-9]{1,6})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z"
@@ -454,10 +470,8 @@ class PostgresCommunicationsStore:
                 (self.practice_id, case_id)).fetchall()
             suppressed = {b["channel"] for b in bindings if self._suppressed(db, b)}
             held = db.execute("""SELECT count(*) AS count FROM chase_communication_events e
-                WHERE e.practice_id=%s AND e.case_id IS NULL AND EXISTS
-                (SELECT 1 FROM chase_communication_bindings b WHERE b.practice_id=e.practice_id
-                 AND b.case_id=%s AND b.channel=e.channel AND b.account_sid=e.account_sid
-                 AND b.sender=e.recipient AND b.phone=e.sender)""", (self.practice_id, case_id)).fetchone()["count"]
+                WHERE e.practice_id=%s AND e.case_id IS NULL AND e.channel='sms' AND """ + _HELD_ON_CASE,
+                (self.practice_id, case_id)).fetchone()["count"]
             return {"mode": "prepared", "operations": [_operation(r) for r in sorted(operations[:200], key=lambda r: (r["created_at"], str(r["operation_id"])))],
                     "events": [_event(r) for r in reversed(events[:200])],
                     "suppression": {"sms": "sms" in suppressed, "automatedVoice": "automated_voice" in suppressed},
