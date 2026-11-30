@@ -15,7 +15,7 @@ from starlette.requests import Request
 
 from .auth import CoreWorkloadPolicy, CoreWorkloadAuthenticator, CorePrincipal, PrincipalError
 from .billing_header import digest as source_digest, source_snapshot, CoreHeaderActor
-from .billing_header_store import PostgresBillingHeaderStore
+from .billing_header_store import PostgresBillingHeaderStore, _Store as _HeaderStoreAlgorithm
 from .provider_handoff import HandoffRequest, prepare_handoff
 from .provider_handoff_store import PostgresHandoffStore, _PostgresUnit
 from .provider_admission import admission_for
@@ -199,6 +199,9 @@ class _CoreLockedSource:
 
 
 class CoreHeaderStore(_CoreLockedSource, PostgresBillingHeaderStore):
+    # The bridge serves no queue list; any progress read keeps the lease checks in _unit.
+    progress = _HeaderStoreAlgorithm.progress
+
     @contextmanager
     def _unit(self, *args, **kwargs):
         lease = _ACTIVE.get()

@@ -282,6 +282,14 @@ class PostgresBillingHeaderStore(_Store):
     def __init__(self, context, *, clock=domain.utc_now):
         self.context, self.practice_id, self.clock = context, context.practice_id, clock
 
+    @staticmethod
+    def _authorize(connection, actor):
+        allowed = connection.execute(
+            "SELECT public.cosmaneura_billing_header_editor_allowed(%s::uuid,%s::uuid,%s) AS allowed",
+            (actor.tenant_id, actor.user_id, actor.role),
+        ).fetchone()
+        domain.require(allowed and allowed["allowed"] is True, "not_authorized")
+
     @contextmanager
     def _unit(self, encounter_id, actor=None, operation_id=None):
         domain.text(encounter_id, 500)
@@ -291,13 +299,67 @@ class PostgresBillingHeaderStore(_Store):
                 connection.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))",
                                    (f"billing-header:{self.practice_id}:{operation_id}",))
             if actor:
-                allowed = connection.execute(
-                    "SELECT public.cosmaneura_billing_header_editor_allowed(%s::uuid,%s::uuid,%s) AS allowed",
-                    (actor.tenant_id, actor.user_id, actor.role),
-                ).fetchone()
-                domain.require(allowed and allowed["allowed"] is True, "not_authorized")
+                self._authorize(connection, actor)
             unit = _PostgresUnit(self, connection, encounter_id)
             yield unit
+
+    def progress(self, encounter_id, *, expected_source, actor):
+        """Queue-list progress from one unlocked snapshot; no clinical text.
+
+        Header, revision, and signoff rows are append-only and their write
+        triggers bind each one to the encounter version it was written against,
+        and every encounter content change bumps that version. Comparing the
+        version therefore pins the source without FOR UPDATE, so a list refresh
+        never queues saves or signoffs behind it.
+        """
+        actor = _actor(actor)
+        domain.text(encounter_id, 500)
+        domain.require(type(expected_source) is dict
+                       and expected_source.get("encounterId") == encounter_id
+                       and type(expected_source.get("encounterVersion")) is int, "source_changed")
+        source_digest = domain.digest(expected_source)
+        with self.context.connection() as connection:
+            self._authorize(connection, actor)
+            row = connection.execute(
+                """SELECT e.version, e.source, h.header_id, h.encounter_version AS header_version,
+                          r.revisions, r.last_revision,
+                          s.header_revision AS reviewed_revision, s.source_sha256 AS reviewed_source
+                     FROM encounters e
+                     LEFT JOIN billing_headers h
+                       ON h.practice_id=e.practice_id AND h.encounter_uid=e.encounter_uid
+                      AND h.source_sha256=%s
+                     LEFT JOIN LATERAL (
+                       SELECT count(*) AS revisions, max(revision) AS last_revision
+                         FROM billing_header_revisions
+                        WHERE practice_id=h.practice_id AND header_id=h.header_id) r ON true
+                     LEFT JOIN LATERAL (
+                       SELECT header_revision, source_sha256 FROM billing_header_signoffs
+                        WHERE practice_id=h.practice_id AND header_id=h.header_id
+                        ORDER BY header_revision DESC LIMIT 1) s ON true
+                    WHERE e.practice_id=%s AND e.external_id=%s""",
+                (source_digest, self.practice_id, encounter_id),
+            ).fetchone()
+        domain.require(row is not None, "header_not_found")
+        domain.require(row["version"] == expected_source["encounterVersion"]
+                       and row["source"] == expected_source.get("ingestionSource"), "source_changed")
+        result = {"schemaVersion": "billing-header-progress.v1",
+                  "encounterVersion": expected_source["encounterVersion"],
+                  "bundleSha256": expected_source["bundleSha256"],
+                  "ingestionSource": expected_source["ingestionSource"],
+                  "status": "not_generated", "revisionNumber": None,
+                  "reviewedRevision": None}
+        if row["header_id"] is None:
+            return result
+        count, reviewed = row["revisions"], row["reviewed_revision"]
+        domain.require(row["header_version"] == row["version"] and type(count) is int
+                       and count <= domain.MAX_REVISIONS and (row["last_revision"] or 0) == count,
+                       "store_invalid")
+        domain.require(reviewed is None or type(reviewed) is int and 0 <= reviewed <= count
+                       and row["reviewed_source"] == source_digest, "store_invalid")
+        result.update(revisionNumber=count, reviewedRevision=reviewed,
+                      status=("reviewed" if reviewed == count
+                              else "review_required" if reviewed is not None else "awaiting_review"))
+        return result
 
     def _locked_encounter(self, conn, encounter_id):
         return conn.execute(PostgresEncounterStore._select() + " WHERE practice_id=%s AND external_id=%s FOR UPDATE",
