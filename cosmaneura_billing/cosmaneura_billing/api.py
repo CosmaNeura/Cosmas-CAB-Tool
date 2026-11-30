@@ -35,7 +35,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
-from fastapi import APIRouter, FastAPI, HTTPException, Request
+from fastapi import APIRouter, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -58,6 +58,7 @@ from .llm import describe_client
 from .orchestrator import BillingOrchestrator, InferenceInputPolicyError
 from .primary_diagnosis import result_primary
 from .persistence import (
+    ENCOUNTER_PAGE_MAX, EncounterSummary,
     MemoryEncounterStore, PersistenceUnavailable, PostgresEncounterStore, PostgresFeedbackStore,
     PostgresMembershipStore, ReviewerNotAuthorized, StaleEncounter,
     ATHENA_REVIEW_OPERATIONAL_SOURCE, DEPLOYABLE_SYNTHETIC_INFERENCE_SOURCES,
@@ -753,7 +754,7 @@ def health(request: Request) -> dict[str, Any]:
         "cptDescriptors": orch.cpt.size if orch.cpt.loaded else 0,
         "cptStatus": _cpt_status(orch.cpt, settings),
         "denialPriors": orch.denial_priors.size,
-        "encounters": len(_request_encounter_store(request).all()),
+        "encounters": _request_encounter_store(request).count(),
         "ta4h": orch.ta4h_observability(),
     }
 
@@ -879,16 +880,38 @@ def liveness() -> dict[str, str]:
 
 
 @router.get("/api/encounters")
-def list_encounters(request: Request) -> list[dict[str, Any]]:
+def list_encounters(
+    request: Request,
+    limit: int = Query(ENCOUNTER_PAGE_MAX, ge=1),
+    offset: int = Query(0, ge=0, le=2**31 - 1),
+) -> list[dict[str, Any]]:
+    from .model_admission import MODEL_SCOPED_SOURCES
     principal = _require_view(request, "provider")
     _request_orchestrator(request)
-    return [{
-        "id": b.encounter_id,
-        "encounterType": b.encounter_type,
-        "submittedEm": b.submitted_em_code,
-        **_encounter_data_policy(row, request),
-        **_encounter_header_progress(row, request, principal),
-    } for row in _request_encounter_store(request).all() for b in [row.bundle]]
+    store = _request_encounter_store(request)
+    page = store.page(limit=min(limit, ENCOUNTER_PAGE_MAX), offset=offset)
+    header_enabled = _request_settings(request).billing_header_enabled
+    # Header pins and model-scope permits hash the exact source documents, so
+    # only those rows of this bounded page read their full chart.
+    needs_chart = {
+        summary.encounter_id for summary in page
+        if header_enabled or summary.source in MODEL_SCOPED_SOURCES
+    }
+    charts = store.get_many(needs_chart) if needs_chart else {}
+    items = []
+    for summary in page:
+        stored = charts.get(summary.encounter_id) if summary.encounter_id in needs_chart else summary
+        if stored is None:
+            continue
+        meta = summary if stored is summary else EncounterSummary.of(stored)
+        items.append({
+            "id": meta.encounter_id,
+            "encounterType": meta.encounter_type,
+            "submittedEm": meta.submitted_em_code,
+            **_encounter_data_policy(stored, request),
+            **_encounter_header_progress(stored, request, principal),
+        })
+    return items
 
 
 def _encounter_header_progress(stored, request, principal):

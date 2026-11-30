@@ -80,6 +80,38 @@ class StoredEncounter:
     source: str | None = None
 
 
+# Hard cap on encounter rows one list read may materialize, whatever the caller
+# requests. Chart documents (intake, transcript, note) never enter list pages.
+ENCOUNTER_PAGE_MAX = 50
+
+
+@dataclass(frozen=True)
+class EncounterSummary:
+    """Worklist metadata for one encounter, without any clinical document."""
+
+    resource_id: str
+    encounter_id: str
+    encounter_type: str
+    submitted_em_code: str | None
+    version: int
+    source: str | None
+
+    @classmethod
+    def of(cls, row: StoredEncounter) -> "EncounterSummary":
+        return cls(
+            resource_id=row.resource_id,
+            encounter_id=row.bundle.encounter_id,
+            encounter_type=row.bundle.encounter_type,
+            submitted_em_code=row.bundle.submitted_em_code,
+            version=row.version,
+            source=row.source,
+        )
+
+
+def _page_bounds(limit: int, offset: int) -> tuple[int, int]:
+    return max(1, min(int(limit), ENCOUNTER_PAGE_MAX)), max(0, int(offset))
+
+
 class MemoryEncounterStore:
     """Explicit local-only encounter store seeded with synthetic fixtures."""
 
@@ -145,6 +177,23 @@ class MemoryEncounterStore:
 
     def all(self) -> list[StoredEncounter]:
         return list(self._items.values())
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def page(self, *, limit: int, offset: int = 0) -> list[EncounterSummary]:
+        limit, offset = _page_bounds(limit, offset)
+        rows = list(self._items.values())[offset:offset + limit]
+        return [EncounterSummary.of(row) for row in rows]
+
+    def get_many(self, encounter_ids: Iterable[str]) -> dict[str, StoredEncounter]:
+        wanted = list(dict.fromkeys(encounter_ids))
+        if len(wanted) > ENCOUNTER_PAGE_MAX:
+            raise ValueError("too many encounters requested")
+        return {
+            encounter_id: self._items[encounter_id]
+            for encounter_id in wanted if encounter_id in self._items
+        }
 
     def healthcheck(self) -> None:
         return None
@@ -333,6 +382,51 @@ class PostgresEncounterStore:
                 (self.context.practice_id,),
             ).fetchall()
         return [self._bundle(row) for row in rows]
+
+    def count(self) -> int:
+        with self.context.connection() as conn:
+            row = conn.execute(
+                "SELECT count(*) AS count FROM encounters WHERE practice_id = %s",
+                (self.context.practice_id,),
+            ).fetchone()
+        return int(row["count"])
+
+    def page(self, *, limit: int, offset: int = 0) -> list[EncounterSummary]:
+        limit, offset = _page_bounds(limit, offset)
+        with self.context.connection() as conn:
+            rows = conn.execute(
+                """SELECT encounter_uid, external_id, encounter_type,
+                          submitted_em_code, version, source
+                     FROM encounters
+                    WHERE practice_id = %s
+                    ORDER BY updated_at DESC, external_id
+                    LIMIT %s OFFSET %s""",
+                (self.context.practice_id, limit, offset),
+            ).fetchall()
+        return [
+            EncounterSummary(
+                resource_id=str(row["encounter_uid"]),
+                encounter_id=row["external_id"],
+                encounter_type=row["encounter_type"],
+                submitted_em_code=row["submitted_em_code"],
+                version=int(row["version"]),
+                source=row["source"],
+            )
+            for row in rows
+        ]
+
+    def get_many(self, encounter_ids: Iterable[str]) -> dict[str, StoredEncounter]:
+        wanted = list(dict.fromkeys(encounter_ids))
+        if len(wanted) > ENCOUNTER_PAGE_MAX:
+            raise ValueError("too many encounters requested")
+        if not wanted:
+            return {}
+        with self.context.connection() as conn:
+            rows = conn.execute(
+                self._select() + " WHERE practice_id = %s AND external_id = ANY(%s)",
+                (self.context.practice_id, wanted),
+            ).fetchall()
+        return {row["external_id"]: self._bundle(row) for row in rows}
 
     def upsert(
         self,
@@ -757,7 +851,8 @@ def postgres_services(settings: Settings) -> PostgresServices:
 
 
 __all__ = [
-    "ATHENA_PREVIEW_SYNTHETIC_SOURCE", "MemoryEncounterStore",
+    "ATHENA_PREVIEW_SYNTHETIC_SOURCE", "ENCOUNTER_PAGE_MAX", "EncounterSummary",
+    "MemoryEncounterStore",
     "PersistenceUnavailable", "PostgresAccessAuditStore",
     "PostgresContext", "PostgresEncounterStore", "PostgresFeedbackStore",
     "PostgresMembershipStore", "PostgresServices",
