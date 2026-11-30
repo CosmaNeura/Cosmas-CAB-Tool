@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { ShieldCheck, Stethoscope, ClipboardCheck, CreditCard, Info, Wifi, WifiOff } from "lucide-react";
-import { api } from "./api.js";
+import { api, listEncounters } from "./api.js";
 import ProviderHeaderLaunch from "./ProviderHeaderLaunch.jsx";
 import { canLaunchHeader, canPreviewHandoff, headerLaunchRequest } from "./providerHeaderLaunch.js";
 import BillingReview from "./BillingReview.jsx";
@@ -178,7 +178,7 @@ function Workspace() {
     setRefreshingProgress(true);
     const deadline = window.setTimeout(() => controller.abort(), 10_000);
     try {
-      const available = await api("/api/encounters", {signal: controller.signal});
+      const available = await listEncounters({signal: controller.signal});
       if (controller.signal.aborted || progressVersion.current !== captured || !Array.isArray(available)) return;
       const entries = available.filter((entry) => encounters.some((known) => known.id === entry.id)
         && isWorkspaceEncounterEntry(entry));
@@ -210,7 +210,7 @@ function Workspace() {
           session.views.includes(current) ? current : session.defaultView
         ));
         if (session.views.includes("provider") || session.views.includes("coder")) {
-          const available = await api("/api/encounters");
+          const available = await listEncounters();
           const encs = available.filter((entry) => isWorkspaceEncounterEntry(entry, canLaunchHeader(session)));
           if (canLaunchHeader(session)) {
             progressPins.current = Object.fromEntries(encs.map((entry) => [entry.id, readHeaderProgress(entry.headerProgress)]));

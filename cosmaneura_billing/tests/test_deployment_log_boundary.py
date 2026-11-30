@@ -23,6 +23,12 @@ from cosmaneura_billing.settings import Settings
 
 RESOURCE_CANARY = "patient-path-canary-70000007"
 ROOT = Path(__file__).resolve().parents[2]
+# Integer list paging is the only query input a protected route may declare;
+# it cannot carry an encounter, patient, claim, chase, or delivery identifier.
+PAGING_QUERY_PARAMS = frozenset({
+    ("/api/encounters", "limit"),
+    ("/api/encounters", "offset"),
+})
 
 
 class _RecordingLogger:
@@ -73,7 +79,15 @@ def test_production_api_routes_never_put_resource_identifiers_in_paths():
     assert api_routes
     assert all(not getattr(route, "param_convertors", {}) for route in api_routes)
     assert all("{" not in route.path and "}" not in route.path for route in api_routes)
-    assert all(not route.dependant.query_params for route in api_routes)
+    declared = {
+        (route.path, param.name): param
+        for route in api_routes
+        for param in route.dependant.query_params
+    }
+    assert set(declared) <= PAGING_QUERY_PARAMS
+    assert all(
+        param.field_info.annotation is int for param in declared.values()
+    )
 
 
 def test_encounter_identifier_in_body_never_reaches_runtime_log(
