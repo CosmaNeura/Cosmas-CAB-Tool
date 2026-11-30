@@ -50,6 +50,9 @@ def check_schema(config):
     dispatcher = dispatcher_from_settings(config)
     with dispatcher.store._db() as db:
         db.execute("SELECT error_code FROM chase_communication_provider_events LIMIT 0")
+        if not db.execute("""SELECT 1 FROM pg_trigger WHERE tgrelid=to_regclass('public.chase_contact_routes')
+                AND tgname='chase_contact_routes_sms_lock' AND tgenabled='A'""").fetchone():
+            raise CommunicationsError(503, "communications_schema_unavailable")
         for suffix in ("senders", "bindings", "operations", "events", "suppressions",
                        "policy_decisions", "consent_decisions", "authorizations",
                        "dispatch_starts", "dispatch_receipts", "provider_events", "dispatch_checks", "cancellations", "unknown_resolutions", "event_reviews"):

@@ -95,9 +95,9 @@ def test_explicit_current_contact_attribution_needs_no_outbound_binding_and_pres
     with TestClient(lane.app) as client, TestClient(lane.callbacks) as callbacks:
         item = inbound(client, callbacks, lane, Body="STOP")
         snapshot = new_case(lane)
-        new_case(lane, "second-target")
+        new_case(lane, "second-target", "+12025550178")
         available = choices(client, lane, item).json()
-        assert {r["chaseId"] for r in available["items"]} == {"target", "second-target"}
+        assert {r["chaseId"] for r in available["items"]} == {"target"}
         cmd = command(item, "target", snapshot)
         assert decide(client, lane, cmd).status_code == 200
         assert choices(client, lane, item).status_code == 409
@@ -119,10 +119,16 @@ def test_legacy_case_leave_stays_global_pending_but_is_not_offered_as_target(lan
         snap = new_case(lane, "other", PHONE)
         bind(client, lane, "other", snap)
         item = inbound(client, callbacks, lane, From=PHONE)
+        # The shared number lists the text on neither case until one holds it alone.
         local = command(item); local["chaseId"] = lane.case
+        assert request(client, lane, "/review-event", **local).status_code == 409
+        new_case(lane, "other", "+12025550178")
         response = request(client, lane, "/review-event", **local)
         assert response.status_code == 200, response.text
         assert request(client, lane).json()["pendingCount"] == 1
+        assert choices(client, lane, item).json()["items"] == []
+        new_case(lane, lane.case, "+12025550179")
+        snap = new_case(lane, "other", PHONE)
         offered = choices(client, lane, item).json()["items"]
         assert [v["chaseId"] for v in offered] == ["other"]
         assert decide(client, lane, command(item, lane.case, lane.snapshot)).status_code == 409
@@ -133,7 +139,9 @@ def test_global_leave_completes_candidate_views_and_never_clears_stop(lane):
     with TestClient(lane.app) as client, TestClient(lane.callbacks) as callbacks:
         bind(client, lane); snap = new_case(lane, "other", PHONE); bind(client, lane, "other", snap)
         item = inbound(client, callbacks, lane, From=PHONE, Body="STOP")
-        assert post(client, lane, "/review-events").json()["heldPending"] == 1
+        for case in (lane.case, "other"):
+            assert request(client, lane, "/review-events", chaseId=case).json()["heldPending"] == 0
+        assert decide(client, lane, command(item, "other", snap)).status_code == 409
         assert decide(client, lane, command(item)).status_code == 200
         for case in (lane.case, "other"):
             assert request(client, lane, "/review-events", chaseId=case).json()["totalPending"] == 0
@@ -212,6 +220,9 @@ def test_pages_counts_case_choices_and_actual_json_frontend_contract(lane):
         rest = choices(client,lane,item,cursor=available["nextCursor"]).json()
         assert len(available["items"]) == 20 and len(rest["items"]) == 1
         target = available["items"][0]; cmd = command(item,target["chaseId"],target["contactSnapshotId"])
+        assert decide(client,lane,cmd).status_code == 409
+        for i in range(1, 21): new_case(lane,f"case-{i:02}",f"+120255502{i:02}")
+        cmd = command(item,target["chaseId"],target["contactSnapshotId"])
         receipt = decide(client,lane,cmd).json(); reviewed = request(client,lane,state="reviewed").json()
         if node:
             bridge = subprocess.run([node,"--input-type=module","-e", """

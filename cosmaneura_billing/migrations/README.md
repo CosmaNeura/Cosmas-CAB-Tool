@@ -433,3 +433,17 @@ work. Unknown/failed source versions cannot automatically restart with a fresh U
 Disable new work and preserve all claims/audits/headers on recovery. Expired orphan
 claims project unknown read-only; an in-flight remote service may finish processing
 an already submitted HTTP request even after its CAB child is terminated.
+
+`029_chase_sms_single_route_attribution` keeps an inbound SMS that the webhook
+left unassigned out of chase review unless exactly one current contact snapshot
+in the practice routes SMS to the sender and that chase holds a current SMS
+binding for it. Historical or sibling bindings no longer list the text on a
+chase. The review trigger accepts an attribution only for a pending inbox source
+whose selected chase is that single current route. It counts routes after
+locking the sender's number; every SMS route insert takes the same transaction
+lock, so a second matching route cannot commit between that count and the
+review commit. The communications API readiness check requires the route-insert
+trigger. Apply this rung before updating the communications API. Earlier
+application versions remain compatible. The down file refuses to restore the
+018 rules; roll back application code instead. No event, contact or review row
+is rewritten.
