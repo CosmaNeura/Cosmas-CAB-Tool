@@ -49,6 +49,9 @@ jobs:
           test "$TRIGGERING_ACTOR" = "JohnClem"
           test "$CONFIRMATION" = "BUILD AND DEPLOY CAB PILOT"
 
+  # The jobs below check out the release commit and run its verifier, so they
+  # only start when the release is the trusted workflow commit itself. This
+  # condition is evaluated from main before any repository code runs.
   build-publish:
     name: Build & publish immutable image
     needs: authorize-production
@@ -58,6 +61,7 @@ jobs:
         github.ref == 'refs/heads/main' &&
         github.actor == 'JohnClem' &&
         github.triggering_actor == 'JohnClem' &&
+        inputs.release_sha == github.sha &&
         needs.authorize-production.result == 'success' &&
         vars.AZURE_CLIENT_ID != ''
       }}
@@ -95,18 +99,21 @@ jobs:
 
       - name: Build the reviewed image without cloud credentials
         working-directory: cosmaneura_billing
+        env:
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          image="${REGISTRY}/${IMAGE_REPO}:${GITHUB_SHA}"
-          docker build -t "$image" .
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          image="${REGISTRY}/${IMAGE_REPO}:${RELEASE_SHA}"
+          /usr/bin/docker build -t "$image" .
 
       - name: Reverify current main before requesting cloud credentials
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          current_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          current_main="$(/usr/bin/gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           test "$current_main" = "$RELEASE_SHA"
 
       - name: Sign in to Azure with workload identity
@@ -117,21 +124,21 @@ jobs:
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
       - name: Registry login (managed identity, no admin credential)
-        run: az acr login --name "${REGISTRY%%.*}"
+        run: /usr/bin/az acr login --name "${REGISTRY%%.*}"
 
       - name: Reverify current main, then publish the immutable image
         id: push
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          current_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          current_main="$(/usr/bin/gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           test "$current_main" = "$RELEASE_SHA"
 
           image="${REGISTRY}/${IMAGE_REPO}:${RELEASE_SHA}"
-          docker push "$image"
-          digest="$(docker inspect --format='{{index .RepoDigests 0}}' "$image" | cut -d@ -f2)"
+          /usr/bin/docker push "$image"
+          digest="$(/usr/bin/docker inspect --format='{{index .RepoDigests 0}}' "$image" | cut -d@ -f2)"
           [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
             echo "Bad digest: $digest" >&2
             exit 1
@@ -142,7 +149,7 @@ jobs:
       - name: Record provenance
         env:
           DIGEST: ${{ steps.push.outputs.digest }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
           REVIEW_URL: ${{ inputs.agent_review_url }}
         run: |
           {
@@ -163,6 +170,7 @@ jobs:
         github.ref == 'refs/heads/main' &&
         github.actor == 'JohnClem' &&
         github.triggering_actor == 'JohnClem' &&
+        inputs.release_sha == github.sha &&
         needs.authorize-production.result == 'success' &&
         needs.build-publish.result == 'success'
       }}
@@ -220,28 +228,28 @@ jobs:
       - name: Record the messaging gates before deploying
         run: |
           set -euo pipefail
-          az containerapp job show -n "$WORKER_JOB" -g "$RESOURCE_GROUP" \
+          /usr/bin/az containerapp job show -n "$WORKER_JOB" -g "$RESOURCE_GROUP" \
             --query "properties.template.containers[0].env[?contains(name,'PATIENT_MESSAGING')].{n:name,v:value}" \
             -o table | tee gates-before.txt
 
       - name: Reverify current main before migration mutation
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          current_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          current_main="$(/usr/bin/gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           test "$current_main" = "$RELEASE_SHA"
 
       - name: Run the ordered-SQL migration job
         run: |
           set -euo pipefail
-          az containerapp job update -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" \
+          /usr/bin/az containerapp job update -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" \
             --image "${REGISTRY}/${IMAGE_REPO}@${DIGEST}" -o none
-          exec_name="$(az containerapp job start -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" --query name -o tsv)"
+          exec_name="$(/usr/bin/az containerapp job start -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" --query name -o tsv)"
           echo "Migration execution: $exec_name"
           for _ in $(seq 1 60); do
-            status="$(az containerapp job execution show -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" \
+            status="$(/usr/bin/az containerapp job execution show -n "$MIGRATION_JOB" -g "$RESOURCE_GROUP" \
               --job-execution-name "$exec_name" --query properties.status -o tsv)"
             case "$status" in
               Succeeded) echo "Migration succeeded."; break ;;
@@ -257,23 +265,23 @@ jobs:
       - name: Reverify current main before application mutation
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          current_main="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          current_main="$(/usr/bin/gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
           test "$current_main" = "$RELEASE_SHA"
 
       - name: Deploy API and chase worker at the same digest
         run: |
           set -euo pipefail
           image="${REGISTRY}/${IMAGE_REPO}@${DIGEST}"
-          az containerapp update -n "$API_APP" -g "$RESOURCE_GROUP" --image "$image" -o none
-          az containerapp job update -n "$WORKER_JOB" -g "$RESOURCE_GROUP" --image "$image" -o none
+          /usr/bin/az containerapp update -n "$API_APP" -g "$RESOURCE_GROUP" --image "$image" -o none
+          /usr/bin/az containerapp job update -n "$WORKER_JOB" -g "$RESOURCE_GROUP" --image "$image" -o none
 
       - name: Verify the messaging gates are unchanged
         run: |
           set -euo pipefail
-          az containerapp job show -n "$WORKER_JOB" -g "$RESOURCE_GROUP" \
+          /usr/bin/az containerapp job show -n "$WORKER_JOB" -g "$RESOURCE_GROUP" \
             --query "properties.template.containers[0].env[?contains(name,'PATIENT_MESSAGING')].{n:name,v:value}" \
             -o table > gates-after.txt
           diff gates-before.txt gates-after.txt || {
@@ -285,9 +293,9 @@ jobs:
       - name: Smoke - protected API must fail closed
         run: |
           set -euo pipefail
-          fqdn="$(az containerapp show -n "$API_APP" -g "$RESOURCE_GROUP" \
+          fqdn="$(/usr/bin/az containerapp show -n "$API_APP" -g "$RESOURCE_GROUP" \
             --query properties.configuration.ingress.fqdn -o tsv)"
-          code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "https://${fqdn}/api/health" || echo 000)"
+          code="$(/usr/bin/curl -sS -o /dev/null -w '%{http_code}' --max-time 30 "https://${fqdn}/api/health" || echo 000)"
           test "$code" = "401" || {
             echo "Expected 401 without a principal, got $code" >&2
             exit 1
@@ -296,7 +304,7 @@ jobs:
 
       - name: Record deployment evidence
         env:
-          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_SHA: ${{ github.sha }}
           REVIEW_URL: ${{ inputs.agent_review_url }}
         run: |
           {
