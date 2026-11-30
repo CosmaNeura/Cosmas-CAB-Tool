@@ -30,7 +30,10 @@ export async function listEncounters(opts = {}, request = api) {
       opts,
     );
     if (!Array.isArray(page)) return page;
+    const before = seen.size;
     for (const entry of page) if (!seen.has(entry?.id)) seen.set(entry?.id, entry);
-    if (page.length < ENCOUNTER_PAGE_SIZE) return [...seen.values()];
+    // A page that adds nothing (for example from a server that ignores the
+    // offset) ends the walk instead of repeating it.
+    if (page.length < ENCOUNTER_PAGE_SIZE || seen.size === before) return [...seen.values()];
   }
 }

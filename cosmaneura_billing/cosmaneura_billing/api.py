@@ -882,7 +882,7 @@ def liveness() -> dict[str, str]:
 @router.get("/api/encounters")
 def list_encounters(
     request: Request,
-    limit: int = Query(ENCOUNTER_PAGE_MAX, ge=1),
+    limit: int = Query(ENCOUNTER_PAGE_MAX, ge=1, le=2**31 - 1),
     offset: int = Query(0, ge=0, le=2**31 - 1),
 ) -> list[dict[str, Any]]:
     from .model_admission import MODEL_SCOPED_SOURCES

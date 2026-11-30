@@ -399,7 +399,7 @@ class PostgresEncounterStore:
                           submitted_em_code, version, source
                      FROM encounters
                     WHERE practice_id = %s
-                    ORDER BY updated_at DESC, external_id
+                    ORDER BY created_at DESC, external_id
                     LIMIT %s OFFSET %s""",
                 (self.context.practice_id, limit, offset),
             ).fetchall()
