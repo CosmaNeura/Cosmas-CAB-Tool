@@ -212,7 +212,9 @@ destinations. `POST /api/chase/task` accepts an opaque chase ID only in its JSON
 body and returns either a fixed digest-pinned synthetic manual-call destination
 or a practice-source-system placeholder. A direct-contract review withholds
 even the synthetic destination until the human gate is resolved. No identifier
-is accepted in a chase URL.
+is accepted in a chase URL. The unassigned-text case picker uses the same
+patient label as the worklist and task, so operational patient references are
+not returned there either.
 
 `POST /api/chase/demo-seed` is an authenticated Admin operator action, not an
 anonymous/public seed path. It requires the exact bundled pack digest, writes
