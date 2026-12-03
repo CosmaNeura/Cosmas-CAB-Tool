@@ -331,6 +331,15 @@ verified against the production gateway, CPT 2026 Standard Update 4, 10,988
 descriptors). Alternatively, point `CPT_DATA_DIR` at an already-extracted
 Standard Data File directory, or set `CPT_AUTO_FETCH=0` to disable fetching.
 
+The Files endpoint answers with a redirect to pre-signed storage. That redirect
+is followed only when its host is listed exactly in
+`CPT_STORAGE_HOST_ALLOWLIST` (comma-separated, no wildcards), the URL is
+`https://` on port 443 with no userinfo, and every DNS answer for the host is a
+global unicast address; the connection goes to the vetted address, without the
+bearer token. With the allowlist empty every redirect is refused and
+`cptStatus` reports an auto-fetch failure. Downloads stop at
+`CPT_DOWNLOAD_MAX_BYTES` (default 16 MiB, at most 256 MiB).
+
 Never commit descriptor files, the downloaded ZIP, or the AMA key/secret —
 CPT content stays under your license, outside the repository.
 
