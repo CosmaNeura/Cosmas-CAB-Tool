@@ -301,13 +301,24 @@ def synthetic_case_for(item: ChaseItem) -> PreparedSyntheticChaseCase | None:
     ), None)
 
 
+OPERATIONAL_PATIENT_LABEL = "Patient record"
+
+
+def patient_label_for(item: ChaseItem) -> str:
+    """Staff display label; an operational patient reference is never copied."""
+    synthetic = synthetic_case_for(item)
+    return synthetic.display_label if synthetic is not None else OPERATIONAL_PATIENT_LABEL
+
+
 __all__ = [
     "EXPECTED_PACK_DIGEST",
+    "OPERATIONAL_PATIENT_LABEL",
     "PACK_ID",
     "SEED_ID",
     "PreparedSyntheticChaseCase",
     "PreparedSyntheticChaseSeed",
     "SyntheticChaseSeedError",
+    "patient_label_for",
     "prepare_synthetic_chase_seed",
     "synthetic_case_for",
 ]

@@ -1396,14 +1396,12 @@ def _chase_outbound_status(settings: Settings) -> dict[str, Any]:
 
 def _chase_row_json(item) -> dict[str, Any]:
     """Minimum-necessary worklist row; contact and internal IDs stay separate."""
-    from .chase.synthetic_demo import synthetic_case_for
+    from .chase.synthetic_demo import patient_label_for, synthetic_case_for
 
     synthetic = synthetic_case_for(item)
     return {
         "chaseId": item.chase_id,
-        "patientLabel": (
-            synthetic.display_label if synthetic is not None else "Patient record"
-        ),
+        "patientLabel": patient_label_for(item),
         "dataClass": "synthetic_demo" if synthetic is not None else "operational",
         "trigger": item.trigger.value,
         "bucket": item.bucket,
@@ -1426,7 +1424,7 @@ def _chase_task_json(
     """One audited contact task without copying operational destinations."""
     from .chase import State
     from .chase.activity import build_activity
-    from .chase.synthetic_demo import synthetic_case_for
+    from .chase.synthetic_demo import patient_label_for, synthetic_case_for
 
     synthetic = synthetic_case_for(item)
     needs_review = item.state is State.NEEDS_REVIEW
@@ -1478,9 +1476,7 @@ def _chase_task_json(
     activity = build_activity(item.attempts)
     return {
         "chaseId": item.chase_id,
-        "patientLabel": (
-            synthetic.display_label if synthetic is not None else "Patient record"
-        ),
+        "patientLabel": patient_label_for(item),
         "dataClass": "synthetic_demo" if synthetic is not None else "operational",
         "state": item.state.value,
         "assigned": bool(item.assignee),

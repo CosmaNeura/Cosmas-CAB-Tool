@@ -9,6 +9,8 @@ import hashlib
 import json
 import re
 
+from ..models import ChaseItem
+from ..synthetic_demo import patient_label_for
 from .postgres import _iso, _uuid
 from .store import CommunicationsError, _hash
 
@@ -128,7 +130,8 @@ class CommunicationsEventReview:
         return row
 
     def _matching_cases(self, db, source, *, after=None, limit=21, case_id=None):
-        return db.execute("""SELECT i.chase_id,i.patient_ref,i.state,i.bucket,s.contact_snapshot_id,s.verified_at
+        return db.execute("""SELECT i.chase_id,i.patient_ref,i.trigger,i.detected_at,i.direct_contract,i.state,i.bucket,
+                s.contact_snapshot_id,s.verified_at
             FROM chase_items i
             JOIN LATERAL (SELECT contact_snapshot_id,verified_at FROM chase_contact_snapshots s
                 WHERE s.practice_id=i.practice_id AND s.chase_id=i.chase_id
@@ -151,7 +154,7 @@ class CommunicationsEventReview:
             source = self._unassigned_source(db, event_ref, source_hash)
             rows = self._matching_cases(db, source, after=after, limit=limit+1)
             return {"schemaVersion": "communications-unassigned-cases.v1", "eventRef": event_ref, "sourceHash": source_hash,
-                "items": [{"chaseId": r["chase_id"], "patientLabel": r["patient_ref"][:160], "state": r["state"],
+                "items": [{"chaseId": r["chase_id"], "patientLabel": patient_label_for(ChaseItem.from_dict(r)), "state": r["state"],
                     "bucket": r["bucket"], "contactSnapshotId": str(r["contact_snapshot_id"]), "verifiedAt": _iso(r["verified_at"])} for r in rows[:limit]],
                 "hasMore": len(rows)>limit, "nextCursor": _page_cursor(tag, rows[limit-1]["chase_id"]) if len(rows)>limit else None}
 
