@@ -1,5 +1,7 @@
 """CPT descriptor loader — runs only on the practice's AMA-licensed files.
 Tests use synthetic placeholder data, NOT real CPT descriptors."""
+import socket
+
 from cosmaneura_billing.knowledge.cpt import CPTDescriptors
 from cosmaneura_billing.schemas import CodeKind, CodeSuggestion
 
@@ -73,12 +75,24 @@ def _fake_ama(monkeypatch, tmp_path, token_status=200, redirect=False):
     zip_bytes = buf.getvalue()
 
     class R:
-        def __init__(self, body): self._b = body
-        def read(self): return self._b
+        status = 200
+        headers = {}
+
+        def __init__(self, body): self._b = _io.BytesIO(body)
+        def read(self, n=-1): return self._b.read(n)
         def __enter__(self): return self
         def __exit__(self, *a): return False
 
     calls = []
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        assert host == "s3.example" and port == 443
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("8.8.8.8", 443))]
+
+    def fake_open_pinned(host, address, target, timeout):
+        calls.append(f"https://{host}{target}")
+        assert (host, address, target) == ("s3.example", "8.8.8.8", "/presigned")
+        return R(zip_bytes)
 
     def fake_urlopen(req, timeout=None):
         url = req.full_url
@@ -90,18 +104,20 @@ def _fake_ama(monkeypatch, tmp_path, token_status=200, redirect=False):
             return R(_json.dumps({"access_token": "tok-1", "expires_in": 3600}).encode())
         if url.endswith("/releases"):
             return R(_json.dumps({"releases": [{"id": "cpt-2026"}]}).encode())
-        if "/files" in url and "s3.example" not in url:
+        if "/files" in url:
             if redirect:
                 raise urllib.error.HTTPError(
                     url, 303, "See Other", {"Location": "https://s3.example/presigned"},
                     _io.BytesIO(b""))
             return R(zip_bytes)
-        if "s3.example" in url:
-            assert "Authorization" not in req.headers, "token must not go to storage"
-            return R(zip_bytes)
         raise AssertionError(f"unexpected url {url}")
 
     monkeypatch.setattr("cosmaneura_billing.knowledge.cpt._urlopen", fake_urlopen)
+    # storage is reached only over the pinned seam, which takes no headers,
+    # so the bearer token cannot be forwarded there
+    monkeypatch.setattr("cosmaneura_billing.knowledge.cpt._open_pinned", fake_open_pinned)
+    monkeypatch.setattr("cosmaneura_billing.knowledge.cpt.socket.getaddrinfo", fake_getaddrinfo)
+    monkeypatch.setenv("CPT_STORAGE_HOST_ALLOWLIST", "s3.example")
     monkeypatch.setenv("AMA_TOKEN_URL", "https://gw.example/oauth2/token")
     monkeypatch.setenv("AMA_BASE_URL", "https://gw.example")
     monkeypatch.setenv("AMA_CONSUMER_KEY", "k")
