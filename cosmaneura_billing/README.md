@@ -338,7 +338,10 @@ is followed only when its host is listed exactly in
 global unicast address; the connection goes to the vetted address, without the
 bearer token. With the allowlist empty every redirect is refused and
 `cptStatus` reports an auto-fetch failure. Downloads stop at
-`CPT_DOWNLOAD_MAX_BYTES` (default 16 MiB, at most 256 MiB).
+`CPT_DOWNLOAD_MAX_BYTES` (default 16 MiB, at most 256 MiB). The storage hop
+connects directly and does not use `HTTPS_PROXY`; behind an egress proxy,
+pre-download with `scripts/fetch_cpt_zip.py` from a host with direct access
+and point `CPT_DATA_DIR` at the extracted files.
 
 Never commit descriptor files, the downloaded ZIP, or the AMA key/secret —
 CPT content stays under your license, outside the repository.

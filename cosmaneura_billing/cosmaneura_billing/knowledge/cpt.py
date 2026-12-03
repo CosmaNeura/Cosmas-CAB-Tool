@@ -97,7 +97,6 @@ REDIRECT_CODES = (301, 302, 303, 307, 308)
 _READ_CHUNK = 64 * 1024
 _DNS_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _TLD_RE = re.compile(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?")
-_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
 
 
 class CPTDownloadRefused(Exception):
@@ -109,15 +108,17 @@ class CPTDownloadRefused(Exception):
 
 def read_capped(response, limit: int) -> bytes:
     """Read at most ``limit`` bytes, refusing (without buffering the rest)
-    when the declared or actual body is larger."""
+    when the declared or actual body is larger, or shorter than declared."""
     headers = getattr(response, "headers", None)
-    declared = headers.get("Content-Length") if headers is not None else None
-    if declared is not None:
+    raw_length = headers.get("Content-Length") if headers is not None else None
+    declared: int | None = None
+    if raw_length is not None:
         try:
-            if int(declared) > limit:
-                raise CPTDownloadRefused("download exceeds the size limit")
+            declared = int(raw_length)
         except ValueError:
             raise CPTDownloadRefused("download has an invalid Content-Length") from None
+        if declared > limit:
+            raise CPTDownloadRefused("download exceeds the size limit")
     chunks: list[bytes] = []
     total = 0
     while True:
@@ -128,6 +129,8 @@ def read_capped(response, limit: int) -> bytes:
         if total > limit:
             raise CPTDownloadRefused("download exceeds the size limit")
         chunks.append(chunk)
+    if declared is not None and total != declared:
+        raise CPTDownloadRefused("download is truncated")
     return b"".join(chunks)
 
 
@@ -136,7 +139,7 @@ def _storage_target(location: str, allowlist: Iterable[str]) -> tuple[str, str]:
 
     Only ``https://<allowlisted DNS name>[:443]/...`` passes. IP literals,
     percent-encoded or non-LDH hosts, userinfo, and other ports never do."""
-    if not location or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in location):
+    if not location or any(not 0x20 < ord(c) < 0x7F for c in location):
         raise CPTDownloadRefused("redirect target is malformed")
     parts = urllib.parse.urlsplit(location)
     if parts.scheme != "https":
@@ -171,8 +174,6 @@ def _is_global_unicast(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> boo
         embedded = [ip.ipv4_mapped, ip.sixtofour]
         if ip.teredo:
             embedded.extend(ip.teredo)
-        if ip in _NAT64_WELL_KNOWN:
-            embedded.append(ipaddress.IPv4Address(int(ip) & 0xFFFFFFFF))
         return all(e is None or _is_global_unicast(e) for e in embedded)
     return True
 
@@ -221,10 +222,14 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
 def _open_pinned(host: str, address: str, target: str, timeout: int):
     """One GET over a pinned connection. Module-level seam so tests can fake it."""
     conn = _PinnedHTTPSConnection(host, address, timeout)
+    response = None
     try:
         conn.request("GET", target, headers={"User-Agent": _UA, "Connection": "close"})
-        yield conn.getresponse()
+        response = conn.getresponse()
+        yield response
     finally:
+        if response is not None:
+            response.close()
         conn.close()
 
 
@@ -346,6 +351,7 @@ class CPTDescriptors:
             if e.code not in REDIRECT_CODES:
                 raise
             loc = e.headers.get("Location")
+            e.close()
             if not loc:
                 raise
         return fetch_presigned(loc, self._settings.cpt_storage_host_allowlist,

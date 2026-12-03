@@ -124,6 +124,7 @@ def _get_file(url: str, token: str, settings: Settings) -> bytes:
                 _auth_help(e.read().decode(errors="ignore")[:300])
             raise SystemExit(f"GET {url} failed: HTTP {e.code}")
         loc = e.headers.get("Location")
+        e.close()
         if not loc:
             raise SystemExit(f"GET {url} redirected with no Location header")
     # pre-signed URL: authenticate by URL only — never forward the token
