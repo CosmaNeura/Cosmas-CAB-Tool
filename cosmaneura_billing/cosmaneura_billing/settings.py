@@ -578,6 +578,8 @@ class Settings:
     icd10_ccsr_csv: str | None = None
     cpt_data_dir: str | None = None
     cpt_auto_fetch: bool = True
+    cpt_storage_host_allowlist: tuple[str, ...] = ()
+    cpt_download_max_bytes: int = 16 * 1024 * 1024
     xdg_cache_home: Path = field(default_factory=lambda: Path.home() / ".cache")
 
     ama_token_url: str | None = None
@@ -1397,6 +1399,14 @@ class Settings:
             icd10_ccsr_csv=_optional(env, "ICD10_CCSR_CSV"),
             cpt_data_dir=_optional(env, "CPT_DATA_DIR"),
             cpt_auto_fetch=_parse_bool(env, "CPT_AUTO_FETCH", True),
+            cpt_storage_host_allowlist=tuple(dict.fromkeys(
+                host.lower()
+                for host in _parse_csv(env, "CPT_STORAGE_HOST_ALLOWLIST", ())
+            )),
+            cpt_download_max_bytes=_parse_bounded_int(
+                env, "CPT_DOWNLOAD_MAX_BYTES", 16 * 1024 * 1024,
+                1024 * 1024, 256 * 1024 * 1024,
+            ),
             xdg_cache_home=cache_home,
             ama_token_url=_optional(env, "AMA_TOKEN_URL"),
             ama_base_url=_optional(env, "AMA_BASE_URL"),

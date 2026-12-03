@@ -12,6 +12,7 @@ Fill in the four values from your Developer Portal application, then run:
     export AMA_BASE_URL='https://<gateway-host>'                 # gateway base, no trailing slash
     export AMA_CONSUMER_KEY='...'                                # Application Consumer Key
     export AMA_CONSUMER_SECRET='...'                             # Application Consumer Secret
+    export CPT_STORAGE_HOST_ALLOWLIST='<storage-host>'           # host the Files endpoint redirects to
     python scripts/fetch_cpt_zip.py --out cpt_standard_data_file.zip
 
 Notes:
@@ -31,6 +32,7 @@ validate credentials without waiting for an engine boot.
 """
 import argparse
 import base64
+import http.client
 import json
 import os
 import sys
@@ -41,6 +43,9 @@ import urllib.request
 # allow running as `python scripts/fetch_cpt_zip.py` from the project root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from cosmaneura_billing.knowledge.cpt import (
+    REDIRECT_CODES, CPTDownloadRefused, fetch_presigned, read_capped,
+)
 from cosmaneura_billing.settings import (
     AMA_CREDENTIAL_ENV_VARS, Settings, SettingsError,
 )
@@ -94,26 +99,37 @@ def get_token(token_url: str, key: str, secret: str) -> str:
     return tok
 
 
-def _get(url: str, token: str, binary: bool = False):
+def _get_json(url: str, token: str):
     req = urllib.request.Request(
         url, headers={"Authorization": f"Bearer {token}", "User-Agent": _UA})
     try:
-        with _urlopen(req, timeout=300 if binary else 120) as r:
-            body = r.read()
-            return body if binary else json.loads(body)
+        with _urlopen(req, timeout=120) as r:
+            return json.loads(r.read())
     except urllib.error.HTTPError as e:
-        if e.code in (301, 302, 303, 307, 308):
-            loc = e.headers.get("Location")
-            if not loc:
-                raise SystemExit(f"GET {url} redirected with no Location header")
-            # pre-signed URL: authenticate by URL only — never forward the token
-            req2 = urllib.request.Request(loc, headers={"User-Agent": _UA})
-            with _urlopen(req2, timeout=300) as r:
-                body = r.read()
-                return body if binary else json.loads(body)
         if e.code in (401, 403):
             _auth_help(e.read().decode(errors="ignore")[:300])
         raise SystemExit(f"GET {url} failed: HTTP {e.code}")
+
+
+def _get_file(url: str, token: str, settings: Settings) -> bytes:
+    limit = settings.cpt_download_max_bytes
+    req = urllib.request.Request(
+        url, headers={"Authorization": f"Bearer {token}", "User-Agent": _UA})
+    try:
+        with _urlopen(req, timeout=300) as r:
+            return read_capped(r, limit)
+    except urllib.error.HTTPError as e:
+        if e.code not in REDIRECT_CODES:
+            if e.code in (401, 403):
+                _auth_help(e.read().decode(errors="ignore")[:300])
+            raise SystemExit(f"GET {url} failed: HTTP {e.code}")
+        loc = e.headers.get("Location")
+        e.close()
+        if not loc:
+            raise SystemExit(f"GET {url} redirected with no Location header")
+    # pre-signed URL: authenticate by URL only — never forward the token
+    return fetch_presigned(loc, settings.cpt_storage_host_allowlist,
+                           timeout=300, limit=limit)
 
 
 def main() -> int:
@@ -148,7 +164,7 @@ def main() -> int:
 
     releases_path = args.releases_path or settings.ama_releases_path
     file_path = args.file_path or settings.ama_file_path
-    releases = _get(base + releases_path, token)
+    releases = _get_json(base + releases_path, token)
     print("Releases endpoint OK. Available releases:", file=sys.stderr)
     print(json.dumps(releases, indent=2)[:1000], file=sys.stderr)
 
@@ -171,10 +187,18 @@ def main() -> int:
     if not release:
         raise SystemExit("Could not determine a release id; pass --release after inspecting the Releases output.")
 
-    blob = _get(
-        base + file_path.format(release=urllib.parse.quote(str(release))),
-        token, binary=True,
-    )
+    try:
+        blob = _get_file(
+            base + file_path.format(release=urllib.parse.quote(str(release))),
+            token, settings,
+        )
+    except CPTDownloadRefused as exc:
+        print(f"download refused: {exc} (see CPT_STORAGE_HOST_ALLOWLIST and "
+              "CPT_DOWNLOAD_MAX_BYTES)", file=sys.stderr)
+        return 1
+    except (OSError, http.client.HTTPException) as exc:
+        print(f"download failed: {type(exc).__name__}", file=sys.stderr)
+        return 1
     with open(args.out, "wb") as fh:
         fh.write(blob)
     print(f"downloaded release '{release}' -> {args.out} ({len(blob):,} bytes)", file=sys.stderr)
