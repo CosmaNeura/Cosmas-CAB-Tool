@@ -433,3 +433,13 @@ work. Unknown/failed source versions cannot automatically restart with a fresh U
 Disable new work and preserve all claims/audits/headers on recovery. Expired orphan
 claims project unknown read-only; an in-flight remote service may finish processing
 an already submitted HTTP request even after its CAB child is terminated.
+
+`029_linear_handoff_canonical` replaces only the body of
+`cosmaneura_handoff_canonical(jsonb)`. Its output is byte-identical to `019`
+(and to `billing_header.canonical`), so stored manifests, receipts, header
+sources and every recorded SHA-256 stay valid. The `019` string branch appended
+one character at a time, so digesting a full note inside handoff acceptance or
+header generation, while the encounter row is locked, grew with the square of
+its length. The replacement keeps printable ASCII runs and escapes each other
+character once, in linear time. Owner, ACL and callers are unchanged. Down keeps
+the linear body; there is nothing to restore.
