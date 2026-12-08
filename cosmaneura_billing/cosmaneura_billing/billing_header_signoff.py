@@ -10,8 +10,8 @@ from uuid import uuid4
 
 from . import billing_header as h
 from .coder_feedback import (
-    EncounterFeedback, FeedbackConflict, feedback_payload_digest, validate_feedback,
-    validate_feedback_shape,
+    EncounterFeedback, FeedbackConflict, feedback_payload_digest, preference_counts,
+    validate_feedback, validate_feedback_shape,
 )
 
 
@@ -235,6 +235,12 @@ class MemoryHeaderFeedbackAdapter:
 
     def revision(self):
         return ("synthetic-header-memory", self.count())
+
+    def preference_counts(self):
+        with self.header_store._lock:
+            rows = list(self.header_store._data["feedback"].values())
+            return (("synthetic-header-memory", len(rows)),
+                    preference_counts(EncounterFeedback.from_dict(row) for row in rows))
 
     def count(self):
         with self.header_store._lock:

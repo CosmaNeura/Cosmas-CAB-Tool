@@ -46,8 +46,9 @@ import os
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Iterable
 
-from .coder_feedback import Action, FeedbackStore, Reason
+from .coder_feedback import Action, FeedbackStore, PreferenceCount, Reason
 from .schemas import CodeKind, CodeSuggestion
 from .settings import Settings
 
@@ -144,23 +145,17 @@ class PreferenceStore:
 
     # ---- derivation ------------------------------------------------------ #
     def _load(self) -> dict:
-        if self._feedback_store is not None:
-            key = ("feedback-store", self._feedback_store.revision())
-            if self._derived is not None and key == self._cache_key:
-                return self._derived
-            feedbacks = self._feedback_store.load()
-            self._cache_key = key
-            self._derived = self._derive(feedbacks)
-            return self._derived
-        p = self.path
-        key = (str(p), p.stat().st_mtime if p.exists() else -1.0)
+        source = (self._feedback_store if self._feedback_store is not None
+                  else FeedbackStore(self.path))
+        key = ("feedback-store", source.revision())
         if self._derived is not None and key == self._cache_key:
             return self._derived
-        self._cache_key = key
-        self._derived = self._derive(FeedbackStore(p).load())
+        revision, counts = source.preference_counts()
+        self._cache_key = ("feedback-store", revision)
+        self._derived = self._derive(counts)
         return self._derived
 
-    def _derive(self, feedbacks) -> dict:
+    def _derive(self, counts: Iterable[PreferenceCount]) -> dict:
         # per (user, code): counters
         rejects: dict = defaultdict(lambda: defaultdict(Counter))   # user -> code -> Counter(reason)
         accepts: dict = defaultdict(Counter)                        # user -> code -> n
@@ -169,28 +164,28 @@ class PreferenceStore:
         em_high: Counter = Counter()
         code_display: dict[str, str] = {}
 
-        for fb in feedbacks:
-            user = fb.coder_id or "unknown"
-            for d in fb.decisions:
-                if d.kind != "ICD10" or not d.engine_code:
-                    if d.kind == "EM":
-                        if d.reason_code == Reason.EM_SUPPORTS_LOWER:
-                            em_low[user] += 1
-                        elif d.reason_code == Reason.EM_SUPPORTS_HIGHER:
-                            em_high[user] += 1
-                    continue
-                key = _norm(d.engine_code)
-                code_display[key] = d.engine_code
-                if d.action == Action.REJECT and d.reason_code in _SUPPRESS_REASONS:
-                    rejects[user][key][d.reason_code] += 1
-                elif d.action == Action.ACCEPT:
-                    accepts[user][key] += 1
-                elif (d.action == Action.MODIFY and d.final_code
-                      and d.reason_code == Reason.DX_LOW_SPECIFICITY
-                      and _family(d.final_code) == _family(d.engine_code)
-                      and _norm(d.final_code) != key):
-                    remaps[user][key][_norm(d.final_code)] += 1
-                    code_display[_norm(d.final_code)] = d.final_code
+        for row in counts:
+            user = row.coder_id or "unknown"
+            n = row.count
+            if row.kind != "ICD10" or not row.engine_code:
+                if row.kind == "EM":
+                    if row.reason_code == Reason.EM_SUPPORTS_LOWER:
+                        em_low[user] += n
+                    elif row.reason_code == Reason.EM_SUPPORTS_HIGHER:
+                        em_high[user] += n
+                continue
+            key = _norm(row.engine_code)
+            code_display[key] = row.engine_code
+            if row.action == Action.REJECT and row.reason_code in _SUPPRESS_REASONS:
+                rejects[user][key][row.reason_code] += n
+            elif row.action == Action.ACCEPT:
+                accepts[user][key] += n
+            elif (row.action == Action.MODIFY and row.final_code
+                  and row.reason_code == Reason.DX_LOW_SPECIFICITY
+                  and _family(row.final_code) == _family(row.engine_code)
+                  and _norm(row.final_code) != key):
+                remaps[user][key][_norm(row.final_code)] += n
+                code_display[_norm(row.final_code)] = row.final_code
         return {"rejects": rejects, "accepts": accepts, "remaps": remaps,
                 "em_low": em_low, "em_high": em_high, "display": code_display}
 

@@ -25,12 +25,14 @@ from __future__ import annotations
 import json
 import hashlib
 import math
+import os
 import threading
 import time
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from statistics import median
+from typing import Iterable, Iterator, NamedTuple
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
 
 from .icd10_validity import valid_human_icd10
@@ -114,6 +116,68 @@ class EncounterFeedback:
         raw.setdefault("encounter_version", 1)
         decs = [CodeDecision(**x) for x in raw.get("decisions", [])]
         return cls(**{**raw, "decisions": decs})
+
+
+class PreferenceCount(NamedTuple):
+    """Note-free aggregate of identical decisions, the only input preferences use."""
+    coder_id: str
+    kind: str
+    engine_code: str | None
+    action: str
+    final_code: str | None
+    reason_code: str | None
+    count: int
+
+
+PREFERENCE_REJECT_REASONS = (Reason.DX_NOT_SUPPORTED, Reason.DX_CONTRADICTED)
+PREFERENCE_EM_REASONS = (Reason.EM_SUPPORTS_LOWER, Reason.EM_SUPPORTS_HIGHER)
+
+
+def is_preference_signal(kind, engine_code, action, final_code, reason_code) -> bool:
+    if kind == "EM":
+        return reason_code in PREFERENCE_EM_REASONS
+    if kind != "ICD10" or not engine_code:
+        return False
+    return (
+        action == Action.ACCEPT
+        or (action == Action.REJECT and reason_code in PREFERENCE_REJECT_REASONS)
+        or (action == Action.MODIFY and bool(final_code)
+            and reason_code == Reason.DX_LOW_SPECIFICITY)
+    )
+
+
+def preference_key(coder_id, kind, engine_code, action, final_code, reason_code):
+    """Group key holding only the fields preferences read, or None.
+
+    Unused free-form columns are dropped so the number of rows is bounded by
+    reviewers and codes, never by how many reviews were submitted.
+    """
+    if not is_preference_signal(kind, engine_code, action, final_code, reason_code):
+        return None
+    if kind == "EM":
+        return (coder_id, kind, None, action, None, reason_code)
+    if action == Action.ACCEPT:
+        return (coder_id, kind, engine_code, action, None, None)
+    if action == Action.REJECT:
+        return (coder_id, kind, engine_code, action, None, reason_code)
+    return (coder_id, kind, engine_code, action, final_code, reason_code)
+
+
+def _fold_preference_counts(counts: dict, feedback: "EncounterFeedback") -> None:
+    for d in feedback.decisions:
+        key = preference_key(feedback.coder_id, d.kind, d.engine_code, d.action,
+                             d.final_code, d.reason_code)
+        if key is None:
+            continue
+        # Rows stay in first-occurrence order; preference tie-breaks depend on it.
+        counts[key] = counts.get(key, 0) + 1
+
+
+def preference_counts(feedbacks: Iterable["EncounterFeedback"]) -> list[PreferenceCount]:
+    counts: dict = {}
+    for feedback in feedbacks:
+        _fold_preference_counts(counts, feedback)
+    return [PreferenceCount(*key, n) for key, n in counts.items()]
 
 
 class FeedbackConflict(ValueError):
@@ -217,20 +281,46 @@ def _file_lock(path: Path) -> threading.Lock:
         return _FILE_LOCKS.setdefault(key, threading.Lock())
 
 
+_PREFERENCE_SIDECAR_FORMAT = 1
+_TAIL_BYTES = 64
+
+
+def _tail_digest(fh, size: int) -> str:
+    start = max(0, size - _TAIL_BYTES)
+    fh.seek(start)
+    return hashlib.sha256(fh.read(size - start)).hexdigest()
+
+
 class FeedbackStore:
-    """Append-only JSONL sink for local development and deterministic tests."""
+    """Append-only JSONL sink for local development and deterministic tests.
+
+    Preference counts live in a sidecar that covers an exact byte prefix of the
+    log, so resolving preferences never rereads review notes.
+    """
 
     def __init__(self, path: str | Path = "coder_feedback.jsonl"):
         self.path = Path(path)
+
+    @property
+    def preference_path(self) -> Path:
+        return self.path.with_name(self.path.name + ".preferences.json")
+
+    def _iter(self) -> Iterator[EncounterFeedback]:
+        if not self.path.exists():
+            return
+        with open(self.path, "rb") as fh:
+            for raw in fh:
+                if raw.strip():
+                    yield EncounterFeedback.from_dict(json.loads(raw))
+
+    def _find(self, review_id: str) -> EncounterFeedback | None:
+        return next((row for row in self._iter() if row.review_id == review_id), None)
 
     def append(self, fb: EncounterFeedback) -> bool:
         """Append once. Exact retry is a no-op; conflicting reuse fails."""
         validate_feedback_shape(fb)
         with _file_lock(self.path):
-            existing = next(
-                (row for row in self.load() if row.review_id == fb.review_id),
-                None,
-            )
+            existing = self._find(fb.review_id)
             if existing is not None:
                 if feedback_payload_digest(existing) != feedback_payload_digest(fb):
                     raise FeedbackConflict("review ID conflicts with an existing review")
@@ -239,16 +329,14 @@ class FeedbackStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with open(self.path, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(fb.to_dict(), separators=(",", ":")) + "\n")
+            self._preference_state()
             return True
 
     def exact_replay(self, fb: EncounterFeedback) -> bool:
         """Classify an existing review before mutable encounter checks."""
         validate_feedback_shape(fb)
         with _file_lock(self.path):
-            existing = next(
-                (row for row in self.load() if row.review_id == fb.review_id),
-                None,
-            )
+            existing = self._find(fb.review_id)
             if existing is None:
                 return False
             if feedback_payload_digest(existing) != feedback_payload_digest(fb):
@@ -256,10 +344,7 @@ class FeedbackStore:
             return True
 
     def load(self) -> list[EncounterFeedback]:
-        if not self.path.exists():
-            return []
-        return [EncounterFeedback.from_dict(json.loads(line))
-                for line in self.path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return list(self._iter())
 
     def revision(self) -> tuple[str, int, int]:
         try:
@@ -268,11 +353,81 @@ class FeedbackStore:
             return (str(self.path), -1, 0)
         return (str(self.path), stat.st_mtime_ns, stat.st_size)
 
+    def preference_counts(self) -> tuple[tuple[str, int, int], list[PreferenceCount]]:
+        with _file_lock(self.path):
+            return self._preference_state()
+
+    def _read_sidecar(self) -> dict | None:
+        try:
+            state = json.loads(self.preference_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not (
+            isinstance(state, dict)
+            and state.get("format") == _PREFERENCE_SIDECAR_FORMAT
+            and type(state.get("size")) is int and state["size"] >= 0
+            and isinstance(state.get("tail"), str)
+            and isinstance(state.get("rows"), list)
+            and all(
+                isinstance(row, list) and len(row) == 7
+                and type(row[6]) is int and row[6] > 0
+                for row in state["rows"]
+            )
+        ):
+            return None
+        return state
+
+    def _write_sidecar(self, size: int, tail: str, counts: dict) -> None:
+        payload = json.dumps({
+            "format": _PREFERENCE_SIDECAR_FORMAT, "size": size, "tail": tail,
+            "rows": [[*key, n] for key, n in counts.items()],
+        }, separators=(",", ":"))
+        tmp = self.preference_path.with_name(
+            f"{self.preference_path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+        )
+        try:
+            tmp.write_text(payload, encoding="utf-8")
+            os.replace(tmp, self.preference_path)
+        except OSError:
+            # The next read refolds from the last durable prefix.
+            tmp.unlink(missing_ok=True)
+
+    def _preference_state(self) -> tuple[tuple[str, int, int], list[PreferenceCount]]:
+        """Caller holds the file lock. Folds only log bytes the sidecar lacks."""
+        try:
+            stat = self.path.stat()
+        except FileNotFoundError:
+            return self.revision(), []
+        revision = (str(self.path), stat.st_mtime_ns, stat.st_size)
+        state = self._read_sidecar()
+        with open(self.path, "rb") as fh:
+            counts: dict = {}
+            start = 0
+            if (state is not None and state["size"] <= stat.st_size
+                    and _tail_digest(fh, state["size"]) == state["tail"]):
+                counts = {tuple(row[:6]): row[6] for row in state["rows"]}
+                start = state["size"]
+            if start == stat.st_size and state is not None:
+                return revision, [PreferenceCount(*k, n) for k, n in counts.items()]
+            fh.seek(start)
+            size = start
+            for raw in fh:
+                if size + len(raw) > stat.st_size:
+                    break
+                size += len(raw)
+                if raw.strip():
+                    _fold_preference_counts(
+                        counts, EncounterFeedback.from_dict(json.loads(raw)),
+                    )
+            tail = _tail_digest(fh, size)
+        self._write_sidecar(size, tail, counts)
+        return revision, [PreferenceCount(*k, n) for k, n in counts.items()]
+
     def healthcheck(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
 
     def count(self) -> int:
-        return len(self.load())
+        return sum(1 for _ in self._iter())
 
 
 # --------------------------------------------------------------------------- #
