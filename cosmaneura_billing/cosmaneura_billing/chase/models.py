@@ -265,3 +265,87 @@ class ChaseItem:
                         if value.get("resolution") is not None else None),
             closed_at=str(value.get("closed_at") or ""),
         )
+
+
+@dataclass(frozen=True)
+class ChaseRow:
+    """One worklist line: list fields and contact-log totals, never its content.
+
+    List and count views use this instead of ``ChaseItem`` so a page read does
+    not carry contact notes or task/resolution payloads. The task view still
+    loads the one full ``ChaseItem`` the user opened.
+    """
+    chase_id: str
+    patient_ref: str
+    trigger: Trigger
+    detected_at: str
+    appointment_at: str
+    state: State
+    priority: int
+    bucket: str
+    direct_contract: dict[str, Any]
+    review_reason: str
+    assignee: str
+    closed_at: str
+    touches: int
+    staff_minutes: float
+    has_pending_task: bool
+
+    @property
+    def is_open(self) -> bool:
+        return self.state not in TERMINAL
+
+    @classmethod
+    def from_item(cls, item: ChaseItem) -> "ChaseRow":
+        return cls(
+            chase_id=item.chase_id, patient_ref=item.patient_ref,
+            trigger=item.trigger, detected_at=item.detected_at,
+            appointment_at=item.appointment_at, state=item.state,
+            priority=item.priority, bucket=item.bucket,
+            direct_contract=dict(item.direct_contract),
+            review_reason=item.review_reason, assignee=item.assignee,
+            closed_at=item.closed_at, touches=item.touches,
+            staff_minutes=item.staff_minutes,
+            has_pending_task=item.pending_task is not None,
+        )
+
+    @classmethod
+    def from_dict(cls, value: dict[str, Any]) -> "ChaseRow":
+        """Rehydrate one persisted summary row; invalid enums fail closed."""
+        return cls(
+            chase_id=str(value["chase_id"]),
+            patient_ref=str(value["patient_ref"]),
+            trigger=Trigger(value["trigger"]),
+            detected_at=str(value["detected_at"]),
+            appointment_at=str(value.get("appointment_at") or ""),
+            state=State(value.get("state") or State.DETECTED.value),
+            priority=int(value.get("priority") or 0),
+            bucket=str(value.get("bucket") or "missing"),
+            direct_contract=dict(value.get("direct_contract") or {}),
+            review_reason=str(value.get("review_reason") or ""),
+            assignee=str(value.get("assignee") or ""),
+            closed_at=str(value.get("closed_at") or ""),
+            touches=int(value.get("touches") or 0),
+            staff_minutes=round(float(value.get("staff_minutes") or 0.0), 2),
+            has_pending_task=bool(value.get("has_pending_task")),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "chase_id": self.chase_id,
+            "patient_ref": self.patient_ref,
+            "trigger": self.trigger.value,
+            "bucket": self.bucket,
+            "detected_at": self.detected_at,
+            "appointment_at": self.appointment_at,
+            "state": self.state.value,
+            "priority": self.priority,
+            "direct_contract": self.direct_contract,
+            "review_reason": self.review_reason,
+            "assignee": self.assignee,
+            "touches": self.touches,
+            "staff_minutes": self.staff_minutes,
+            "has_pending_task": self.has_pending_task,
+            "closed_at": self.closed_at,
+            "open": self.is_open,
+        }

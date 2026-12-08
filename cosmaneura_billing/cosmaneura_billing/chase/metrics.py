@@ -105,7 +105,20 @@ def baseline_comparison(
     missing baseline stays visibly missing instead of becoming a number somebody
     quotes back later.
     """
-    measured = summarize(items)
+    return compare_to_baseline(
+        summarize(items),
+        baseline_minutes_per_card=baseline_minutes_per_card,
+        baseline_claims_held_monthly=baseline_claims_held_monthly,
+    )
+
+
+def compare_to_baseline(
+    measured: dict[str, Any],
+    *,
+    baseline_minutes_per_card: Optional[float] = None,
+    baseline_claims_held_monthly: Optional[int] = None,
+) -> dict[str, Any]:
+    """``baseline_comparison`` over a summary a store already aggregated."""
     out: dict[str, Any] = {"measured": measured, "baseline_available": False}
     if baseline_minutes_per_card and measured.get("staff_minutes_per_card") is not None:
         out["baseline_available"] = True

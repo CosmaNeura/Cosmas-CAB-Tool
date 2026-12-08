@@ -15,13 +15,20 @@ from collections.abc import Callable, Iterable, Mapping
 from contextlib import contextmanager
 from typing import Any, Optional, Protocol
 
-from .models import Attempt, ChaseItem
-from .worklist import ChaseActionConflict, Worklist
+from .models import TERMINAL, Attempt, Channel, ChaseItem, ChaseRow, State
+from .worklist import (
+    BUCKETS, PAGE_LIMIT, ChaseActionConflict, Worklist, WorklistPage,
+    page_bounds,
+)
 from ..settings import Settings
 
 
 class ChaseStore(Protocol):
-    """Storage surface consumed by the API and future scheduler."""
+    """Storage surface consumed by the API and future scheduler.
+
+    List, count, and metric views are bounded or aggregated by the store; no
+    request path loads the practice's whole chase history.
+    """
 
     def upsert(self, item: ChaseItem) -> ChaseItem: ...
     def extend(self, items: Iterable[ChaseItem], **kwargs) -> list[ChaseItem]: ...
@@ -29,11 +36,29 @@ class ChaseStore(Protocol):
     def mutate(
         self, chase_id: str, change: Callable[[ChaseItem], Any], **kwargs,
     ) -> Optional[ChaseItem]: ...
-    def rows(self, **filters: Any) -> list[ChaseItem]: ...
     def counts(self) -> dict[str, Any]: ...
-    def all_items(self) -> list[ChaseItem]: ...
+    def worklist_page(self, **filters: Any) -> WorklistPage: ...
+    def metrics_summary(self) -> dict[str, Any]: ...
     def healthcheck(self) -> None: ...
-    def to_dict(self, **filters: Any) -> dict[str, Any]: ...
+
+
+_TERMINAL_STATES = sorted(state.value for state in TERMINAL)
+_OPEN_STATES = [state.value for state in State if state not in TERMINAL]
+# ISO 8601 shapes the chase domain writes. Anything else, including strings
+# PostgreSQL would accept such as 'now' or 'today', drops out of the median the
+# same way ``metrics._days_between`` drops an unparseable pair.
+_ISO_TIMESTAMP = (
+    r"^\d{4}-\d{2}-\d{2}"
+    r"([T ]\d{2}:\d{2}(:\d{2}(\.\d{1,6})?)?(Z|[+-]\d{2}:\d{2})?)?$"
+)
+
+
+def _timestamp_or_null(column: str) -> str:
+    return (
+        f"(CASE WHEN {column} ~ '{_ISO_TIMESTAMP}'"
+        f" AND pg_input_is_valid({column}, 'timestamptz')"
+        f" THEN {column}::timestamptz END)"
+    )
 
 
 class PostgresChaseStore:
@@ -73,11 +98,16 @@ class PostgresChaseStore:
         return f"PostgresChaseStore(practice_id={self.practice_id!r}, dsn='<redacted>')"
 
     @contextmanager
-    def _connection(self):
+    def _connection(self, *, read_snapshot: bool = False):
         try:
             with self._connect(
                 self._dsn, row_factory=self._dict_row, connect_timeout=3,
             ) as conn:
+                if read_snapshot:
+                    # Counts and the page must describe the same history.
+                    conn.execute(
+                        "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY"
+                    )
                 conn.execute(
                     "SELECT set_config('cosmaneura.practice_id', %s, true)",
                     (self.practice_id,),
@@ -88,24 +118,21 @@ class PostgresChaseStore:
             raise PersistenceUnavailable("Postgres chase storage is unavailable") from exc
 
     # --------------------------------------------------------------- loading #
-    def _load_items(self, conn, chase_ids: list[str] | None = None) -> list[ChaseItem]:
-        params: list[Any] = [self.practice_id]
-        where = "practice_id = %s"
-        if chase_ids is not None:
-            if not chase_ids:
-                return []
-            where += " AND chase_id = ANY(%s)"
-            params.append(chase_ids)
+    def _load_items(self, conn, chase_ids: list[str]) -> list[ChaseItem]:
+        """Load the full contact log and payloads for the named chases only."""
+        if not chase_ids:
+            return []
 
         with conn.cursor() as cur:
             cur.execute(
-                f"""SELECT chase_id, patient_ref, trigger, detected_at,
-                           appointment_at, state, priority, bucket,
-                           direct_contract, review_reason, assignee, closed_at
-                      FROM chase_items
-                     WHERE {where}
-                     ORDER BY priority DESC, detected_at, patient_ref""",
-                params,
+                """SELECT chase_id, patient_ref, trigger, detected_at,
+                          appointment_at, state, priority, bucket,
+                          direct_contract, review_reason, assignee, closed_at
+                     FROM chase_items
+                    WHERE practice_id = %s AND chase_id = ANY(%s)
+                    ORDER BY priority DESC, detected_at, patient_ref
+                    LIMIT %s""",
+                (self.practice_id, chase_ids, len(chase_ids)),
             )
             rows = cur.fetchall()
             if not rows:
@@ -149,9 +176,229 @@ class PostgresChaseStore:
             "resolution": resolutions.get(row["chase_id"]),
         }) for row in rows]
 
-    def all_items(self) -> list[ChaseItem]:
+    # ----------------------------------------------------------- list views #
+    def _counts(
+        self, conn, match: str = "", match_params: Iterable[Any] = (),
+    ) -> tuple[dict[str, Any], int]:
+        """Aggregate header counts, and how many rows ``match`` selects, in SQL."""
+        columns = [
+            "count(*) FILTER (WHERE state <> ALL(%s)) AS open",
+            "count(*) FILTER (WHERE state = ANY(%s)) AS closed",
+            "count(*) FILTER (WHERE state <> ALL(%s) AND assignee = '') AS unassigned",
+        ]
+        params: list[Any] = [_TERMINAL_STATES] * 3
+        for index, bucket in enumerate(BUCKETS):
+            columns.append(
+                f"count(*) FILTER (WHERE state <> ALL(%s) AND bucket = %s) AS bucket_{index}"
+            )
+            params.extend([_TERMINAL_STATES, bucket])
+        for index, state in enumerate(_OPEN_STATES):
+            columns.append(f"count(*) FILTER (WHERE state = %s) AS state_{index}")
+            params.append(state)
+        columns.append(f"count(*) FILTER (WHERE {match or 'false'}) AS matched")
+        params.extend(match_params)
+        params.append(self.practice_id)
+        row = conn.execute(
+            f"""SELECT {', '.join(columns)}
+                  FROM chase_items
+                 WHERE practice_id = %s""",
+            params,
+        ).fetchone()
+        counts = {
+            "open": row["open"],
+            "by_bucket": {
+                bucket: row[f"bucket_{index}"] for index, bucket in enumerate(BUCKETS)
+            },
+            "by_state": {
+                state: row[f"state_{index}"] for index, state in enumerate(_OPEN_STATES)
+            },
+            "needs_person": row[f"state_{_OPEN_STATES.index(State.NEEDS_REVIEW.value)}"],
+            "unassigned": row["unassigned"],
+            "closed": row["closed"],
+        }
+        return counts, row["matched"]
+
+    @staticmethod
+    def _page_filter(
+        *, bucket: str, assignee: str, needs_person: bool,
+    ) -> tuple[str, list[Any]]:
+        clauses, params = ["state <> ALL(%s)"], [_TERMINAL_STATES]
+        if bucket:
+            clauses.append("bucket = %s")
+            params.append(bucket)
+        if assignee:
+            clauses.append("assignee = %s")
+            params.append(assignee)
+        if needs_person:
+            clauses.append("state = %s")
+            params.append(State.NEEDS_REVIEW.value)
+        return " AND ".join(clauses), params
+
+    def _page(
+        self, conn, *, bucket: str = "", assignee: str = "",
+        needs_person: bool = False, offset: int = 0, limit: int = PAGE_LIMIT,
+    ) -> WorklistPage:
+        offset, limit = page_bounds(offset, limit)
+        match, match_params = self._page_filter(
+            bucket=bucket, assignee=assignee, needs_person=needs_person,
+        )
+        counts, matched = self._counts(conn, match, match_params)
+        # Contact-log totals come from aggregates over this page only; attempt
+        # notes and task/resolution payloads are never selected for a list.
+        rows = conn.execute(
+            f"""SELECT page.chase_id, page.patient_ref, page.trigger,
+                       page.detected_at, page.appointment_at, page.state,
+                       page.priority, page.bucket, page.direct_contract,
+                       page.review_reason, page.assignee, page.closed_at,
+                       COALESCE(contact.touches, 0) AS touches,
+                       COALESCE(contact.staff_minutes, 0) AS staff_minutes,
+                       EXISTS (
+                           SELECT 1 FROM chase_pending_tasks AS pending
+                            WHERE pending.practice_id = page.practice_id
+                              AND pending.chase_id = page.chase_id
+                       ) AS has_pending_task
+                  FROM (
+                        SELECT practice_id, chase_id, patient_ref, trigger,
+                               detected_at, appointment_at, state, priority,
+                               bucket, direct_contract, review_reason,
+                               assignee, closed_at
+                          FROM chase_items
+                         WHERE practice_id = %s AND {match}
+                         ORDER BY priority DESC, detected_at COLLATE "C",
+                                  patient_ref COLLATE "C", chase_id COLLATE "C"
+                         LIMIT %s OFFSET %s
+                       ) AS page
+                  LEFT JOIN LATERAL (
+                        SELECT count(*) AS touches,
+                               sum(attempt.minutes_spent) AS staff_minutes
+                          FROM chase_attempts AS attempt
+                         WHERE attempt.practice_id = page.practice_id
+                           AND attempt.chase_id = page.chase_id
+                       ) AS contact ON true
+                 ORDER BY page.priority DESC, page.detected_at COLLATE "C",
+                          page.patient_ref COLLATE "C", page.chase_id COLLATE "C"
+            """,
+            [self.practice_id, *match_params, limit, offset],
+        ).fetchall()
+        return WorklistPage(
+            counts=counts, rows=[ChaseRow.from_dict(row) for row in rows],
+            offset=offset, limit=limit, matched=matched,
+        )
+
+    def counts(self) -> dict[str, Any]:
         with self._connection() as conn:
-            return self._load_items(conn)
+            return self._counts(conn)[0]
+
+    def worklist_page(self, **filters: Any) -> WorklistPage:
+        with self._connection(read_snapshot=True) as conn:
+            return self._page(conn, **filters)
+
+    def metrics_summary(self) -> dict[str, Any]:
+        """``metrics.summarize`` computed by PostgreSQL aggregates.
+
+        Only one row per statement reaches Python, however long the history.
+        """
+        with self._connection(read_snapshot=True) as conn:
+            # Naive timestamps are UTC, matching ``metrics._days_between``.
+            conn.execute("SELECT set_config('TimeZone', 'UTC', true)")
+            items = conn.execute(
+                """SELECT count(*) AS chases,
+                          count(*) FILTER (WHERE state <> ALL(%s)) AS outstanding,
+                          count(*) FILTER (WHERE state = %s) AS verified_closed,
+                          count(*) FILTER (WHERE state = %s) AS escalated,
+                          count(*) FILTER (WHERE state = %s) AS unreachable,
+                          count(*) FILTER (WHERE state = %s) AS needs_person
+                     FROM chase_items
+                    WHERE practice_id = %s""",
+                (
+                    _TERMINAL_STATES, State.VERIFIED_CLOSED.value,
+                    State.ESCALATED.value, State.UNREACHABLE.value,
+                    State.NEEDS_REVIEW.value, self.practice_id,
+                ),
+            ).fetchone()
+            if not items["chases"]:
+                return {"chases": 0}
+
+            channels = [channel.value for channel in Channel]
+            channel_columns = ", ".join(
+                f"count(*) FILTER (WHERE channel = %s) AS channel_{index}"
+                for index in range(len(channels))
+            )
+            contact = conn.execute(
+                f"""SELECT count(*) AS touches,
+                           count(*) FILTER (WHERE actor = 'system') AS system_touches,
+                           {channel_columns}
+                      FROM chase_attempts
+                     WHERE practice_id = %s""",
+                (*channels, self.practice_id),
+            ).fetchone()
+            # float8 round() ties to even, as Python's round() does for
+            # ``ChaseItem.staff_minutes``; numeric round() would not.
+            minutes = conn.execute(
+                """SELECT COALESCE(sum(item_minutes), 0) AS staff_minutes
+                     FROM (
+                           SELECT round(sum(minutes_spent) * 100) / 100 AS item_minutes
+                             FROM chase_attempts
+                            WHERE practice_id = %s
+                            GROUP BY chase_id
+                          ) AS per_item""",
+                (self.practice_id,),
+            ).fetchone()
+            detected = _timestamp_or_null("item.detected_at")
+            closed = _timestamp_or_null("item.closed_at")
+            medians = conn.execute(
+                f"""SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY days)
+                               AS median_days,
+                           percentile_cont(0.5) WITHIN GROUP (ORDER BY touches)
+                               AS median_touches
+                      FROM (
+                            SELECT round(
+                                       extract(epoch FROM {closed} - {detected})::float8
+                                       / 86400 * 100
+                                   ) / 100 AS days,
+                                   (SELECT count(*) FROM chase_attempts AS attempt
+                                     WHERE attempt.practice_id = item.practice_id
+                                       AND attempt.chase_id = item.chase_id
+                                   ) AS touches
+                              FROM chase_items AS item
+                             WHERE item.practice_id = %s AND item.state = %s
+                           ) AS verified""",
+                (self.practice_id, State.VERIFIED_CLOSED.value),
+            ).fetchone()
+
+        verified = items["verified_closed"]
+        resolved = items["chases"] - items["outstanding"]
+        staff_minutes = float(minutes["staff_minutes"])
+        touches = contact["touches"]
+        return {
+            "chases": items["chases"],
+            "outstanding": items["outstanding"],
+            "verified_closed": verified,
+            "escalated": items["escalated"],
+            "unreachable": items["unreachable"],
+            "completion_rate": round(verified / resolved, 3) if resolved else None,
+            "median_days_to_card": (
+                round(medians["median_days"], 2)
+                if medians["median_days"] is not None else None
+            ),
+            "median_touches_to_card": (
+                round(medians["median_touches"], 2)
+                if medians["median_touches"] is not None else None
+            ),
+            "staff_minutes_total": round(staff_minutes, 2),
+            "staff_minutes_per_card": (
+                round(staff_minutes / verified, 2) if verified else None
+            ),
+            "touches_by_channel": {
+                channel: contact[f"channel_{index}"]
+                for index, channel in enumerate(channels)
+                if contact[f"channel_{index}"]
+            },
+            "automated_touch_share": (
+                round(contact["system_touches"] / touches, 3) if touches else None
+            ),
+            "needs_person": items["needs_person"],
+        }
 
     def healthcheck(self) -> None:
         """Prove the configured database and chase schema are reachable."""
@@ -273,6 +520,7 @@ class PostgresChaseStore:
                      FROM chase_items
                     WHERE practice_id = %s
                       AND patient_ref = %s AND trigger = %s
+                    LIMIT 1
                     FOR UPDATE""",
                 (self.practice_id, item.patient_ref, item.trigger.value),
             )
@@ -309,6 +557,7 @@ class PostgresChaseStore:
                     """SELECT chase_id FROM chase_items
                         WHERE practice_id = %s
                           AND patient_ref = %s AND trigger = %s
+                        LIMIT 1
                         FOR UPDATE""",
                     (self.practice_id, item.patient_ref, item.trigger.value),
                 )
@@ -378,17 +627,11 @@ class PostgresChaseStore:
     def extend_and_snapshot(
         self, items: Iterable[ChaseItem], *, audit_event,
     ) -> dict[str, Any]:
-        """Return the committed response view without a post-audit DB read."""
+        """Return the committed first worklist page without a post-audit DB read."""
         with self._connection() as conn:
             for item in items:
                 self._upsert(conn, item)
-            snapshot = Worklist()
-            for item in self._load_items(conn):
-                snapshot.items[Worklist._key(item)] = item
-            payload = {
-                "counts": snapshot.counts(),
-                "rows": [item.to_dict() for item in snapshot.rows()],
-            }
+            payload = self._page(conn).to_dict()
             self._commit_audit(conn, audit_event)
             return payload
 
@@ -428,26 +671,6 @@ class PostgresChaseStore:
             self._sync_related(conn, item, previous_attempts=previous_attempts)
             self._commit_audit(conn, audit_event)
             return item
-
-    # ---------------------------------------------------------------- views #
-    def _snapshot(self) -> Worklist:
-        snapshot = Worklist()
-        for item in self.all_items():
-            snapshot.items[Worklist._key(item)] = item
-        return snapshot
-
-    def rows(self, **filters: Any) -> list[ChaseItem]:
-        return self._snapshot().rows(**filters)
-
-    def counts(self) -> dict[str, Any]:
-        return self._snapshot().counts()
-
-    def to_dict(self, **filters: Any) -> dict[str, Any]:
-        snapshot = self._snapshot()
-        return {
-            "counts": snapshot.counts(),
-            "rows": [item.to_dict() for item in snapshot.rows(**filters)],
-        }
 
 
 def chase_store_from_settings(settings: Settings) -> ChaseStore:
