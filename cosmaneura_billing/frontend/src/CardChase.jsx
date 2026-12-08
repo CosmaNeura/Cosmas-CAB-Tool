@@ -367,8 +367,11 @@ function FollowUpTask({
   );
 }
 
+const worklistBody = (bucket, offset) => ({...(bucket ? {bucket} : {}), ...(offset ? {offset} : {})});
+
 export default function CardChase({ live, demoSeed = null, manageChase = false, billingHeaderAvailable = false, onNavigationLockChange }) {
   const [bucket, setBucket] = useState("");
+  const [offset, setOffset] = useState(0);
   const [query, setQuery] = useState("");
   const [worklist, setWorklist] = useState(null);
   const [loading, setLoading] = useState(false);
@@ -416,7 +419,7 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
         const observed = epoch, caseEpochs = new Map(countState.current.caseEpochs);
         const ids = listedCaseIds(countState.current.worklist);
         const response = await api("/api/chase/worklist", {method: "POST", signal,
-          body: bucket ? {bucket} : {}});
+          body: worklistBody(bucket, offset)});
         return {epoch: observed, caseEpochs, counts: readListedCounts(response, ids)};
       },
       accept: ({epoch: observed, caseEpochs, counts}) => {
@@ -432,7 +435,7 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
       },
       failed: () => { if (epoch === countState.current.epoch) setCountUpdate((current) => ({...current, stale: true})); },
     });
-  }, [live, manageChase, bucket]);
+  }, [live, manageChase, bucket, offset]);
 
 
   const refreshAppliedCase = async (chaseId) => {
@@ -482,8 +485,13 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
     try {
       const result = await api("/api/chase/worklist", {
         method: "POST",
-        body: bucket ? { bucket } : {},
+        body: worklistBody(bucket, offset),
       });
+      // A page emptied by closed cases falls back to the first page.
+      if (offset > 0 && Array.isArray(result?.rows) && result.rows.length === 0) {
+        setOffset(0);
+        return;
+      }
       setWorklist(result);
       setCountUpdate({at: hasCommunicationCounts(result) ? Date.now() : null, stale: false});
     } catch (loadError) {
@@ -503,7 +511,7 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
     setTaskLoading(false);
     setTaskError(null);
     load();
-  }, [bucket, live]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [bucket, offset, live]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const openTaskById = async (chaseId) => {
     const requestId = ++taskRequestIdRef.current;
@@ -630,6 +638,10 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
   const shown = (worklist?.rows || []).filter((row) =>
     [row.patientLabel, row.chaseId, row.bucket, row.state].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
   const number = (value) => Number.isSafeInteger(value) && value >= 0 ? value : "—";
+  const page = worklist?.page;
+  const paged = Number.isSafeInteger(page?.offset) && Number.isSafeInteger(page?.limit) && page.limit > 0
+    && Number.isSafeInteger(page?.matched) && (page.offset > 0 || page.hasMore === true);
+  const pageLocked = loading || actionBusy || inboxLocked || athenaLocked || mutationNavigationLocked;
   return (
     <div>
       <header className="mb-4 flex flex-wrap items-end justify-between gap-4">
@@ -658,7 +670,7 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
           <div className="border-b border-slate-200 p-4">
             <div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-semibold text-slate-900">Work queue</h2><span className="text-xs text-slate-500">{shown.length} shown</span></div>
             <label className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2"><Search size={15} className="text-slate-400" /><input type="search" aria-label="Search cases" placeholder="Search cases…" value={query} onChange={(event) => setQuery(event.target.value)} className="min-w-0 flex-1 bg-transparent text-sm outline-none" /></label>
-            <div className="mt-3 flex flex-wrap gap-1.5">{FILTERS.map(([value, label]) => <button type="button" key={value || "all"} onClick={() => { if (!mutationNavigationRef.current) setBucket(value); }} disabled={actionBusy || inboxLocked || athenaLocked || mutationNavigationLocked} aria-pressed={bucket === value} className={`rounded-md px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${bucket === value ? "bg-sky-800 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}{counts ? ` · ${number(value ? counts.by_bucket?.[value] : counts.open)}` : ""}</button>)}</div>
+            <div className="mt-3 flex flex-wrap gap-1.5">{FILTERS.map(([value, label]) => <button type="button" key={value || "all"} onClick={() => { if (!mutationNavigationRef.current) { setBucket(value); setOffset(0); } }} disabled={actionBusy || inboxLocked || athenaLocked || mutationNavigationLocked} aria-pressed={bucket === value} className={`rounded-md px-2.5 py-1.5 text-xs font-medium disabled:opacity-50 ${bucket === value ? "bg-sky-800 text-white" : "text-slate-600 hover:bg-slate-100"}`}>{label}{counts ? ` · ${number(value ? counts.by_bucket?.[value] : counts.open)}` : ""}</button>)}</div>
           </div>
           <div className="overflow-x-auto">
             <div className="min-w-[440px]">
@@ -673,6 +685,13 @@ export default function CardChase({ live, demoSeed = null, manageChase = false, 
               })}</div>}
             </div>
           </div>
+          {paged && <nav aria-label="Work queue pages" className="flex items-center justify-between gap-2 border-t border-slate-200 px-4 py-2 text-xs text-slate-500">
+            <span>Cases {page.offset + 1}–{page.offset + (worklist.rows?.length || 0)} of {number(page.matched)}</span>
+            <span className="flex gap-1.5">
+              <button type="button" onClick={() => setOffset(Math.max(0, page.offset - page.limit))} disabled={pageLocked || page.offset === 0} className="rounded-md border border-slate-300 px-2 py-1 font-medium disabled:opacity-50">Previous</button>
+              <button type="button" onClick={() => setOffset(page.offset + page.limit)} disabled={pageLocked || page.hasMore !== true} className="rounded-md border border-slate-300 px-2 py-1 font-medium disabled:opacity-50">Next</button>
+            </span>
+          </nav>}
         </section>
 
         <FollowUpTask
