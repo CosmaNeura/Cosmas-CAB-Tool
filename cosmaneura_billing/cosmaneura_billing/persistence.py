@@ -17,7 +17,8 @@ from .auth import (
     AuthPrincipal, PrincipalRoleError, PrincipalStoreUnavailable,
 )
 from .coder_feedback import (
-    CodeDecision, EncounterFeedback, FeedbackConflict,
+    PREFERENCE_EM_REASONS, PREFERENCE_REJECT_REASONS,
+    CodeDecision, EncounterFeedback, FeedbackConflict, PreferenceCount, Reason,
     feedback_payload_digest, validate_feedback, validate_feedback_shape,
 )
 from .schemas import VisitBundle
@@ -719,6 +720,64 @@ class PostgresFeedbackStore:
                 (self.context.practice_id,),
             ).fetchone()
         return int(row["revision"])
+
+    def preference_counts(self) -> tuple[int, list[PreferenceCount]]:
+        """Aggregate preference signals in SQL; note columns are never read."""
+        with self.context.connection() as conn:
+            revision = int(conn.execute(
+                """SELECT COALESCE(max(feedback_id), 0) AS revision
+                     FROM coder_feedback WHERE practice_id = %s""",
+                (self.context.practice_id,),
+            ).fetchone()["revision"])
+            rows = conn.execute(
+                """SELECT cf.coder_user_id::text AS coder_id, d.kind,
+                          CASE WHEN d.kind = 'ICD10'
+                               THEN d.engine_code END AS engine_code,
+                          d.action,
+                          CASE WHEN d.kind = 'ICD10' AND d.action = 'modify'
+                               THEN d.final_code END AS final_code,
+                          CASE WHEN d.kind = 'ICD10' AND d.action = 'accept'
+                               THEN NULL ELSE d.reason_code END AS reason_code,
+                          count(*) AS n
+                     FROM coder_feedback_decisions d
+                     JOIN coder_feedback cf
+                       ON cf.practice_id = d.practice_id
+                      AND cf.feedback_id = d.feedback_id
+                    WHERE d.practice_id = %s
+                      AND d.feedback_id <= %s
+                      AND (
+                          (d.kind = 'EM' AND d.reason_code = ANY(%s))
+                          OR (
+                              d.kind = 'ICD10'
+                              AND d.engine_code IS NOT NULL
+                              AND (
+                                  d.action = 'accept'
+                                  OR (d.action = 'reject'
+                                      AND d.reason_code = ANY(%s))
+                                  OR (d.action = 'modify'
+                                      AND d.final_code IS NOT NULL
+                                      AND d.reason_code = %s)
+                              )
+                          )
+                      )
+                    GROUP BY 1, 2, 3, 4, 5, 6
+                    -- ordinal is CHECK-constrained to 0..499.
+                    ORDER BY min(d.feedback_id * 500 + d.ordinal)""",
+                (
+                    self.context.practice_id, revision,
+                    list(PREFERENCE_EM_REASONS),
+                    list(PREFERENCE_REJECT_REASONS),
+                    Reason.DX_LOW_SPECIFICITY,
+                ),
+            ).fetchall()
+        return revision, [
+            PreferenceCount(
+                row["coder_id"], row["kind"], row["engine_code"],
+                row["action"], row["final_code"], row["reason_code"],
+                int(row["n"]),
+            )
+            for row in rows
+        ]
 
     def count(self) -> int:
         with self.context.connection() as conn:

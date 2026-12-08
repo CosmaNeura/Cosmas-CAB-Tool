@@ -17,6 +17,7 @@ venv/
 
 # Local artifacts
 coder_feedback.jsonl
+coder_feedback.jsonl.preferences.json*
 *.log
 .DS_Store
 
