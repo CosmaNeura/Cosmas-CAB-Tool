@@ -48,7 +48,9 @@ from .access_audit import (
 )
 from .auth import AuthPrincipal, EntraAuthMiddleware
 from .billing_tab import build_billing_tab_view
-from .chase.worklist import ChaseActionConflict
+from .chase.worklist import (
+    MAX_PAGE_OFFSET as CHASE_MAX_PAGE_OFFSET, ChaseActionConflict,
+)
 from .chase.store import PostgresChaseStore
 from .coder_feedback import EncounterFeedback, FeedbackConflict, FeedbackStore
 from .completeness import OverrideRequiresReason, applicable_rulepack, check_note
@@ -558,6 +560,7 @@ class ChaseWorklistRequest(StrictRequest):
     bucket: str = Field(default="", max_length=32)
     assignee: str = Field(default="", max_length=128)
     needsPerson: bool = False
+    offset: int = Field(default=0, ge=0, le=CHASE_MAX_PAGE_OFFSET)
 
 
 class ChaseMetricsRequest(StrictRequest):
@@ -1415,7 +1418,7 @@ def _chase_row_json(item) -> dict[str, Any]:
         "assigned": bool(item.assignee),
         "touches": item.touches,
         "staffMinutes": item.staff_minutes,
-        "hasPendingTask": item.pending_task is not None,
+        "hasPendingTask": item.has_pending_task,
         "open": item.is_open,
     }
 
@@ -1574,12 +1577,13 @@ def chase_worklist(
             "approved_at": durable.get("activatedAt") or None,
             "durable_status": durable,
         })
-    rows = ctx["store"].rows(
+    page = ctx["store"].worklist_page(
         bucket=req.bucket,
         assignee=req.assignee,
         needs_person=req.needsPerson,
+        offset=req.offset,
     )
-    projected = [_chase_row_json(item) for item in rows]
+    projected = [_chase_row_json(row) for row in page.rows]
     config = _request_settings(request)
     communications_available = config.communications_enabled and _request_principal(request).has_any_role(("Admin", "BillingStaff"))
     if communications_available:
@@ -1599,8 +1603,9 @@ def chase_worklist(
             row["communicationReview"] = counts[row["chaseId"]]
             row["touches"] += attempts[row["chaseId"]]
     return {
-        "counts": ctx["store"].counts(),
+        "counts": page.counts,
         "rows": projected,
+        "page": page.page_dict(),
         **({"communications": {"available": True, "mode": "durable"}} if communications_available else {}),
         "policy": policy_view,
         "outbound": _chase_outbound_status(_request_settings(request)),
@@ -1956,7 +1961,7 @@ def chase_detect(request: Request, req: ChaseDetectRequest) -> dict[str, Any]:
         request.state.audit_completion_committed = True
     else:
         store.extend(found)
-        worklist = store.to_dict()
+        worklist = store.worklist_page().to_dict()
     return {"checked": len(snapshots), "detected": len(found), **worklist}
 
 
@@ -1964,11 +1969,11 @@ def chase_detect(request: Request, req: ChaseDetectRequest) -> dict[str, Any]:
 def chase_metrics(
     request: Request, req: ChaseMetricsRequest,
 ) -> dict[str, Any]:
-    from .chase.metrics import baseline_comparison
+    from .chase.metrics import compare_to_baseline
 
     _require_view(request, "chase")
-    return baseline_comparison(
-        _request_chase_context(request)["store"].all_items(),
+    return compare_to_baseline(
+        _request_chase_context(request)["store"].metrics_summary(),
         baseline_minutes_per_card=req.baselineMinutesPerCard,
         baseline_claims_held_monthly=req.baselineClaimsHeldMonthly)
 

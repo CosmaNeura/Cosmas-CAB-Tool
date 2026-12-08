@@ -140,7 +140,7 @@ def test_practice_scope_isolation_is_enforced_by_every_key():
 
     assert practice_a.get("chase-pg-1").assignee == "cindy"
     assert practice_b.get("chase-pg-1").assignee == ""
-    assert len(practice_a.all_items()) == len(practice_b.all_items()) == 1
+    assert practice_a.counts()["open"] == practice_b.counts()["open"] == 1
 
 
 def test_concurrent_replicas_append_without_losing_an_attempt():
